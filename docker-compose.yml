@@ -5,7 +5,6 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: tempodns
-    init: true
     restart: unless-stopped
     ports:
       - "127.0.0.1:${HOST_PORT:-28620}:8080"
