@@ -5,7 +5,7 @@
 TempoDNS 是一个面向多节点架构的自托管控制台：Web 页面完成所有配置，后台调度器持续把 Cloudflare 上指定记录的当前值与「该时段的期望值」对账，发现差异时通过 Cloudflare API 自动更新；所有凭据加密存储，所有关键操作写入审计日志。
 
 - **线上参考实例**：<https://cfdns.zikl.dev>（仅管理员可见，无默认密码）
-- **容器镜像**：`docker.zikl.dev/cloudflare-dns-scheduler:latest` / `:1.0.0`
+- **容器镜像**：`docker.zikl.dev/cloudflare-dns-scheduler:latest` / `:1.0.1`
 - **技术栈**：Node.js 22 · TypeScript · Fastify 5 · React 19 · Vite · SQLite (better-sqlite3) · Caddy（宿主 TLS 终止）
 
 ---
@@ -214,7 +214,7 @@ Caddy 会自动管理 Let's Encrypt 证书并将 HTTP 308 重定向到 HTTPS。�
 | Web 加固 | Helmet CSP（`default-src 'self'`, `script-src 'self'`, 无外部脚本/字体/CDN, `frame-ancestors 'none'`）、HSTS、升级不安全请求、COOP/CORP、`nosniff`、`no-referrer`、API `no-store`、`X-Robots-Tag: noindex` |
 | 日志 | pino 对 Cookie/Authorization/Set-Cookie 脱敏；审计日志严格白名单内容；错误响应不回显堆栈；Cloudflare 错误文案统一映射 |
 | 容器 | 多阶段构建、非 root `node` 用户、`tini` 作为 PID1、只读根文件系统、tmpfs `/tmp`、`cap_drop: ALL`、`no-new-privileges`、PID 限制、内存限制、日志轮转、健康检查 |
-| 供应链 | `package-lock.json` 锁定依赖；GitHub Actions 执行 typecheck + 30 项自动化测试 + 构建 + Docker 构建 |
+| 供应链 | `package-lock.json` 锁定依赖；GitHub Actions 执行 typecheck + 33 项自动化测试 + 构建 + Docker 构建 |
 
 ### 账号恢复
 
@@ -238,7 +238,7 @@ docker run --rm -v tempodns_data:/data -v "$PWD/backups:/backup" alpine \
 ### 本地构建并启动
 
 ```bash
-docker build -t docker.zikl.dev/cloudflare-dns-scheduler:1.0.0 \
+docker build -t docker.zikl.dev/cloudflare-dns-scheduler:1.0.1 \
              -t docker.zikl.dev/cloudflare-dns-scheduler:latest .
 docker compose up -d --force-recreate
 ```
@@ -247,7 +247,7 @@ docker compose up -d --force-recreate
 
 ```bash
 docker login docker.zikl.dev
-docker push docker.zikl.dev/cloudflare-dns-scheduler:1.0.0
+docker push docker.zikl.dev/cloudflare-dns-scheduler:1.0.1
 docker push docker.zikl.dev/cloudflare-dns-scheduler:latest
 ```
 
@@ -255,10 +255,10 @@ docker push docker.zikl.dev/cloudflare-dns-scheduler:latest
 
 ```bash
 docker build \
-  --build-arg VERSION=1.0.0 \
+  --build-arg VERSION=1.0.1 \
   --build-arg VCS_REF="$(git rev-parse --short HEAD)" \
   --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-  -t docker.zikl.dev/cloudflare-dns-scheduler:1.0.0 \
+  -t docker.zikl.dev/cloudflare-dns-scheduler:1.0.1 \
   -t docker.zikl.dev/cloudflare-dns-scheduler:latest .
 ```
 
@@ -292,7 +292,7 @@ docker image prune -f
 ```bash
 npm ci
 npm run typecheck      # 服务端 + 前端 TypeScript 严格检查
-npm test               # Vitest：schedule / crypto / API 集成，共 30 项
+npm test               # Vitest：schedule / crypto / API 集成 / Modal 焦点回归，共 33 项
 npm run build          # tsc 服务端 + Vite 前端 -> dist/
 npm start              # 需提供环境变量，见 .env.example
 ```
@@ -308,7 +308,7 @@ PUBLIC_ORIGIN=http://localhost:5173 \
 node dist/server/index.js
 ```
 
-后端测试不访问真实 Cloudflare：`tests/api.test.ts` 注入确定性的 Cloudflare API 替身，覆盖首次初始化与 TOTP 绑定、MFA 登录、恢复码单次使用与重放保护、改密撤销会话、CSRF/Origin/Content-Type 拒绝、限流、凭据加密与无明文回显、目标/规则校验、按时段 PATCH 与回切、漂移修复、失败退避与手动恢复、凭据占用保护、审计日志敏感信息检查。`tests/schedule.test.ts` 覆盖边界包含性、优先级、跨午夜、星期、下一次切换、时间线和 DST；`tests/crypto.test.ts` 覆盖 GCM 篡改检测、Argon2id、RFC 6238 测试向量、恢复码规范化。
+后端测试不访问真实 Cloudflare：`tests/api.test.ts` 注入确定性的 Cloudflare API 替身，覆盖首次初始化与 TOTP 绑定、MFA 登录、恢复码单次使用与重放保护、改密撤销会话、CSRF/Origin/Content-Type 拒绝、限流、凭据加密与无明文回显、目标/规则校验、按时段 PATCH 与回切、漂移修复、失败退避与手动恢复、凭据占用保护、审计日志敏感信息检查。`tests/schedule.test.ts` 覆盖边界包含性、优先级、跨午夜、星期、下一次切换、时间线和 DST；`tests/crypto.test.ts` 覆盖 GCM 篡改检测、Argon2id、RFC 6238 测试向量、恢复码规范化。`tests/modal-focus.test.ts` 在 jsdom 中回归验证：父组件定时重渲染、`busy` 状态切换时，模态框不会抢占用户正在编辑的输入框焦点，并且关闭后正确恢复焦点。
 
 ---
 

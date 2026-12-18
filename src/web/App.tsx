@@ -36,6 +36,29 @@ function metaFor(path: string) {
   return NAV.find((item) => item.path === path) ?? NAV[0];
 }
 
+/**
+ * Isolated one-second clock. Keeping this ticker in its own leaf component prevents the
+ * entire authenticated application (including open editor forms) from re-rendering every second.
+ */
+function TopbarClock() {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const tick = () => { if (document.visibilityState !== 'hidden') setNow(Date.now()); };
+    const timer = window.setInterval(tick, 1000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, []);
+  return (
+    <div className="topbar-clock" title="浏览器本地时间">
+      <strong>{formatTimeWithSeconds(new Date(now))}</strong>
+      <span>{formatTime(now)} · 本地</span>
+    </div>
+  );
+}
+
 function Sidebar({
   route,
   navigate,
@@ -118,7 +141,6 @@ function AppInner() {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [togglingScheduler, setTogglingScheduler] = useState(false);
-  const [now, setNow] = useState(() => Date.now());
   const routeRef = useRef(route);
   routeRef.current = route;
 
@@ -205,12 +227,6 @@ function AppInner() {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [auth?.authenticated]);
-
-  useEffect(() => {
-    if (!auth?.authenticated) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
   }, [auth?.authenticated]);
 
   const handleAuthenticated = useCallback(async () => {
@@ -328,10 +344,7 @@ function AppInner() {
             ) : (
               <div className="scheduler-status connecting"><i aria-hidden="true" /><div><strong>正在连接调度器…</strong><span>读取运行状态</span></div></div>
             )}
-            <div className="topbar-clock" title="浏览器本地时间">
-              <strong>{formatTimeWithSeconds(new Date(now))}</strong>
-              <span>{formatTime(now)} · 本地</span>
-            </div>
+            <TopbarClock />
           </div>
         </header>
         <main id="main-content" tabIndex={-1} className="page-main">
@@ -350,7 +363,7 @@ function AppInner() {
             <SettingsPage user={auth.user} csrf={csrf} onLoggedOut={handleLoggedOut} />
           ) : null}
         </main>
-        <footer className="app-footer"><span>TempoDNS v1.0.0</span><span>时间驱动 · 最小权限 · 全链路审计</span></footer>
+        <footer className="app-footer"><span>TempoDNS v1.0.1</span><span>时间驱动 · 最小权限 · 全链路审计</span></footer>
       </div>
     </div>
   );

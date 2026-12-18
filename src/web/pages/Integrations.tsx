@@ -123,6 +123,9 @@ export function IntegrationsPage({
     }
   }, []);
 
+  const closeEditor = useCallback(() => setEditing(null), []);
+  const cancelDelete = useCallback(() => setDeleting(null), []);
+
   useEffect(() => { void load(); }, [load]);
 
   const test = async (item: Integration) => {
@@ -249,7 +252,7 @@ export function IntegrationsPage({
         <IntegrationModal
           integration={editing === 'new' ? null : editing}
           csrf={csrf}
-          onClose={() => setEditing(null)}
+          onClose={closeEditor}
           onSaved={async (message) => {
             setEditing(null);
             notify('success', message);
@@ -266,7 +269,7 @@ export function IntegrationsPage({
           busy={busyDelete}
           confirmLabel="删除凭据"
           description={<><p>确定删除凭据 <strong>「{deleting.name}」</strong> 吗？</p><p>加密保存的 API Token 会从数据库中永久移除。此操作不会影响 Cloudflare 上的任何 DNS 记录或 Token 本身。</p></>}
-          onCancel={() => setDeleting(null)}
+          onCancel={cancelDelete}
           onConfirm={() => void confirmDelete()}
         />
       ) : null}

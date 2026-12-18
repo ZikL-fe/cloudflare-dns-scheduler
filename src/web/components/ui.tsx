@@ -205,23 +205,40 @@ export function Modal({
 }) {
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
+  // Keep the latest callbacks in refs. They must never be effect dependencies: parent pages
+  // pass inline callbacks and re-render periodically, which previously re-ran this effect,
+  // restored old focus and stole focus back to the first field every second while typing.
+  const onCloseRef = useRef(onClose);
+  const busyRef = useRef(busy);
+  onCloseRef.current = onClose;
+  busyRef.current = busy;
+
+  // Mount-only lifecycle: lock scroll, install keyboard handling and perform initial focus once.
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !busy) {
+      if (event.key === 'Escape' && !busyRef.current) {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
+        return;
       }
       if (event.key === 'Tab' && dialogRef.current) {
         const nodes = dialogRef.current.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])');
         const visible = Array.from(nodes).filter((n) => n.offsetParent !== null);
-        if (visible.length === 0) return;
+        if (visible.length === 0) {
+          event.preventDefault();
+          return;
+        }
         const first = visible[0];
         const last = visible[visible.length - 1];
-        if (event.shiftKey && document.activeElement === first) {
+        const active = document.activeElement;
+        if (!dialogRef.current.contains(active)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        } else if (event.shiftKey && active === first) {
           event.preventDefault();
           last.focus();
-        } else if (!event.shiftKey && document.activeElement === last) {
+        } else if (!event.shiftKey && active === last) {
           event.preventDefault();
           first.focus();
         }
@@ -231,16 +248,19 @@ export function Modal({
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const timer = window.setTimeout(() => {
-      const auto = dialogRef.current?.querySelector<HTMLElement>('[data-autofocus="true"], input:not([disabled]), select:not([disabled])');
-      auto?.focus();
+      // If the user already focused a control inside the dialog, leave it untouched.
+      if (dialogRef.current?.contains(document.activeElement)) return;
+      const auto = dialogRef.current?.querySelector<HTMLElement>('[data-autofocus="true"]')
+        ?? dialogRef.current?.querySelector<HTMLElement>('input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])');
+      auto?.focus({ preventScroll: true });
     }, 40);
     return () => {
       document.removeEventListener('keydown', onKey);
       document.body.style.overflow = prevOverflow;
       window.clearTimeout(timer);
-      previous?.focus?.();
+      if (previous?.isConnected) previous.focus({ preventScroll: true });
     };
-  }, [busy, onClose]);
+  }, []);
 
   return createPortal(
     <div

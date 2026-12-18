@@ -478,11 +478,19 @@ export function TargetsPage({
     }
   }, []);
 
+  const closeEditor = useCallback(() => setEditing(null), []);
+  const cancelDelete = useCallback(() => setDeleting(null), []);
+
   useEffect(() => { void loadIntegrations(); }, [loadIntegrations]);
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    // No need to tick the page behind a dialog; freezing it avoids pointless re-renders of the form.
+    if (editing !== null || deleting !== null) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'hidden') setNow(Date.now());
+    }, 1000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [editing, deleting]);
   useEffect(() => {
     if (!notice) return;
     const timer = window.setTimeout(() => setNotice(''), 4500);
@@ -668,7 +676,7 @@ export function TargetsPage({
           target={editing === 'new' ? null : editing}
           integrations={integrations}
           csrf={csrf}
-          onClose={() => setEditing(null)}
+          onClose={closeEditor}
           onSaved={async (saved) => {
             setEditing(null);
             setNotice(editing === 'new' ? `已创建解析目标「${saved.name}」，调度器正在协调 Cloudflare 记录` : `已保存「${saved.name}」的配置`);
@@ -685,7 +693,7 @@ export function TargetsPage({
           busy={busyDelete}
           confirmLabel="删除目标"
           description={<><p>确定删除 <strong>「{deleting.name}」</strong>（<code>{deleting.recordName}</code>）吗？</p><p>这只会移除 TempoDNS 中的调度配置与历史关联，不会修改或删除 Cloudflare 上的真实 DNS 记录。</p></>}
-          onCancel={() => setDeleting(null)}
+          onCancel={cancelDelete}
           onConfirm={() => void confirmDelete()}
         />
       ) : null}
