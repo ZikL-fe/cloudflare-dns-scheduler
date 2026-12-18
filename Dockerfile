@@ -4,6 +4,10 @@ ARG NODE_VERSION=22-bookworm-slim
 # ---------- Dependencies (cached layer) ----------
 FROM node:${NODE_VERSION} AS deps
 WORKDIR /app
+# Toolchain for native addons (better-sqlite3 / argon2); not shipped in runtime.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 make g++ \
+ && rm -rf /var/lib/apt/lists/*
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci
 
