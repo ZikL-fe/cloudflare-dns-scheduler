@@ -21,6 +21,7 @@ const FILTERS = [
   { value: 'target.', label: '解析目标' },
   { value: 'integration.', label: 'Cloudflare 凭据' },
   { value: 'scheduler.', label: '调度器' },
+  { value: 'bark.', label: 'Bark 通知' },
 ];
 
 function ToneIcon({ tone }: { tone: AuditTone }) {

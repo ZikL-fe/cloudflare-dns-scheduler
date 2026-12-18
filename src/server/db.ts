@@ -117,6 +117,45 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_action_ts ON audit_logs(action, ts DESC);
+
+CREATE TABLE IF NOT EXISTS bark_config (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  enabled INTEGER NOT NULL DEFAULT 0,
+  server_url TEXT NOT NULL,
+  device_key_ct TEXT NOT NULL,
+  device_key_iv TEXT NOT NULL,
+  device_key_tag TEXT NOT NULL,
+  device_key_last4 TEXT NOT NULL,
+  group_name TEXT NOT NULL DEFAULT 'TempoDNS',
+  level TEXT NOT NULL DEFAULT 'active',
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS switch_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  target_id TEXT NOT NULL,
+  target_name TEXT NOT NULL,
+  record_name TEXT NOT NULL,
+  record_type TEXT NOT NULL,
+  proxied INTEGER NOT NULL DEFAULT 0,
+  trigger TEXT NOT NULL,
+  previous_value TEXT,
+  desired_value TEXT NOT NULL,
+  final_value TEXT,
+  update_status TEXT NOT NULL,
+  error_message TEXT,
+  created_at INTEGER NOT NULL,
+  verify_status TEXT NOT NULL DEFAULT 'skipped',
+  verify_due_at INTEGER,
+  verified_at INTEGER,
+  verify_detail TEXT,
+  bark_status TEXT,
+  bark_error TEXT,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_switch_logs_created ON switch_logs(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_switch_logs_target ON switch_logs(target_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_switch_logs_verify ON switch_logs(verify_status, verify_due_at);
 `;
 
 export function openDatabase(dbPath: string, options: { memory?: boolean } = {}): Db {

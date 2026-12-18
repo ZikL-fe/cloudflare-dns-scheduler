@@ -20,15 +20,16 @@ TempoDNS is a single-administrator control plane for Cloudflare DNS records. It 
 
 ### Secrets at rest
 
-- Cloudflare API tokens and TOTP secrets are encrypted with AES-256-GCM using a 256-bit key from `MASTER_ENCRYPTION_KEY`.
+- Cloudflare API tokens, TOTP secrets and the Bark Device Key are encrypted with AES-256-GCM using a 256-bit key from `MASTER_ENCRYPTION_KEY`.
 - Each ciphertext uses a fresh 96-bit random IV and authenticated associated data bound to the record identity; tampering or moving ciphertext between records fails authentication.
-- API responses only return the last four characters of a Cloudflare token. Tokens, passwords, TOTP secrets and recovery codes are never written to audit logs.
+- API responses only return the last four characters of a Cloudflare token or Bark Device Key. Tokens, passwords, TOTP secrets, recovery codes and Bark Device Keys are never written to audit logs or switch logs.
 - The SQLite database file is created with mode `0600`; in Docker it lives in a named volume and the process runs as unprivileged `node` with all Linux capabilities dropped, a read-only root filesystem, `no-new-privileges`, and a PID limit.
 
 ### Application hardening
 
 - All writes are validated with Zod schemas plus strict record-type-specific validation (IPv4, canonical IPv6, CNAME hostname; TTL allow-list; IANA timezone; HH:MM; weekdays; limits).
-- Cloudflare is the only outbound integration; its base URL is fixed (configurable only by the operator via environment) and requests have timeouts. Zone/record IDs must be 32 hex characters.
+- Outbound integrations are restricted: Cloudflare API base URL is fixed (operator-only env override), DNS verification queries only the fixed public Cloudflare and Google DoH endpoints, and the administrator-supplied Bark server URL is validated to http(s) public origins only (credentials, query strings, localhost, private/loopback/link-local IP literals and `.local/.internal` names are rejected; URL credentials are forbidden). All outbound requests have timeouts. Zone/record IDs must be 32 hex characters.
+- Bark alert bodies never include Device Keys or Cloudflare API tokens; only target names, record names, DNS values and error details are sent. Bark delivery failures are recorded in audit logs and switch logs.
 - Strict Content-Security-Policy (`script-src 'self'`, no external origins), HSTS and `upgrade-insecure-requests` in production, frame-ancestors `none`, `nosniff`, no-referrer, COOP/CORP, no-store on API responses, and no CORS headers.
 - Login failures, MFA failures, configuration changes, DNS updates, failures and recoveries are written to a persistent audit log.
 - Scheduler applies changes only when the live record differs from the desired value and re-checks Cloudflare for external drift. Failed writes use capped exponential backoff.

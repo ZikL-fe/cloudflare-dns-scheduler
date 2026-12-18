@@ -5,7 +5,7 @@
 TempoDNS 是一个面向多节点架构的自托管控制台：Web 页面完成所有配置，后台调度器持续把 Cloudflare 上指定记录的当前值与「该时段的期望值」对账，发现差异时通过 Cloudflare API 自动更新；所有凭据加密存储，所有关键操作写入审计日志。
 
 - **线上参考实例**：<https://cfdns.zikl.dev>（仅管理员可见，无默认密码）
-- **容器镜像**：`docker.zikl.dev/cloudflare-dns-scheduler:latest` / `:1.0.1`
+- **容器镜像**：`docker.zikl.dev/cloudflare-dns-scheduler:latest` / `:1.1.0`
 - **技术栈**：Node.js 22 · TypeScript · Fastify 5 · React 19 · Vite · SQLite (better-sqlite3) · Caddy（宿主 TLS 终止）
 
 ---
@@ -24,8 +24,11 @@ TempoDNS 是一个面向多节点架构的自托管控制台：Web 页面完成�
 | 总览仪表盘 | 未来 24 小时时间线、接下来切换、当前时间、同步率、近 24h 更新次数、最近动态 |
 | Cloudflare 凭据管理 | Token 在线校验后 AES-256-GCM 加密入库，仅回显末 4 位；支持测试连接、轮换 Token |
 | 安全认证 | 首次初始化引导令牌、Argon2id 密码、强制 TOTP 双因素、一次性恢复码、安全 Cookie 会话、CSRF/Origin 校验、限流与锁定 |
-| 审计日志 | 登录尝试、MFA 失败、改密、凭据变更、目标变更、调度暂停/恢复、每次 DNS 更新/失败/恢复，均不记录任何密钥 |
-| 运维控制 | 网页一键暂停/恢复自动调度、单个目标启停、手动「立即同步」 |
+| 审计日志 | 登录尝试、MFA 失败、改密、凭据变更、目标变更、调度暂停/恢复、每次 DNS 更新/失败/恢复、验证通过/异常与 Bark 投递失败，均不记录任何密钥 |
+| 切换日志 | 每次真实写入 Cloudflare 都生成独立切换记录：切换前值、实际值、触发方式（自动/手动）、写入成功/失败、错误信息、灰云/橙云标识、触发方式、写入成功/失败、验证状态、Bark 通知状态 |
+| 切换后 1 分钟 DNS 验证 | 成功切换 60 秒后，调度器通过 **Cloudflare DoH (1.1.1.1)** 和 **Google Public DNS** 检查公网解析；灰云记录要求全部解析器均返回期望值，橙云记录检查公网是否可解析。支持 A / AAAA / CNAME |
+| Bark 故障告警 | 切换失败、切换后 DNS 验证异常时，通过 Bark 官方 V2 `POST /push` JSON 接口推送手机通知；连续重试失败合并通知避免刷屏；支持自建 Bark 服务器、通知分组与中断级别，配置界面可发送测试通知 |
+| 运维控制 | 网页一键暂停/恢复自动调度、单个目标启停、手动「立即同步」；暂停期间仍会执行已到期的事后验证 |
 | 交付友好 | 多阶段 Docker 构建、非 root 运行、只读根文件系统、命名数据卷、健康检查、GitHub Actions CI |
 
 ---
@@ -48,8 +51,10 @@ flowchart LR
 2. 按目标时区计算当前本地星期与分钟，规则按顺序匹配，命中第一条启用的规则即停止，否则使用兜底值。
 3. 当期望值变化，或超过漂移检查周期（默认 300 秒），调用 Cloudflare 读取实时记录。
 4. 实时值不同则 `PATCH` 更新并写入 `dns.updated` 审计；相同则仅刷新检查时间。
-5. 写入失败时保存脱敏后的错误，目标标记为异常并进入退避重试。
-6. 同一目标的并发同步（调度 tick 与手动立即同步）通过队列串行化。
+5. 每次真实 `PATCH` 成功都会写入 `switch_logs`，把验证任务安排在 60 秒后；若期间该目标又发生新的成功切换，旧任务标记为 `superseded`，避免用旧值误报。
+6. 失败尝试同样写入切换日志、标记目标异常并进入退避重试；同一失败周期内首次失败立即通过 Bark 告警，后续重试仅记日志不重复推送。
+7. 调度 tick 首先处理所有已到期的验证任务（即使自动调度已暂停）：灰云记录必须每个 DoH 解析器都返回期望值；验证失败同样写入日志并推送 Bark。
+8. 同一目标的并发同步（调度 tick 与手动立即同步）通过队列串行化。
 
 ### 规则语义（重要）
 
@@ -116,6 +121,8 @@ openssl rand -base64 32        # BOOTSTRAP_TOKEN
 | `SCHEDULER_INTERVAL_SECONDS` | 否 | `20` | 调度器 tick 间隔（5–3600 秒） |
 | `DRIFT_CHECK_SECONDS` | 否 | `300` | 对已同步记录重新读取 Cloudflare 检查外部漂移的周期（30–86400 秒） |
 | `CF_API_TIMEOUT_MS` | 否 | `12000` | Cloudflare API 请求超时（1000–60000 ms） |
+| `DNS_VERIFY_DELAY_SECONDS` | 否 | `60` | 成功切换后等待多少秒执行公网 DNS 验证（1–3600，生产保持 60） |
+| `BARK_TIMEOUT_MS` | 否 | `8000` | Bark 推送请求超时（1000–60000 ms） |
 | `HOST_PORT` | 否 | `28620` | Compose 在宿主机 `127.0.0.1` 上暴露的端口 |
 | `TEMPO_IMAGE` | 否 | `docker.zikl.dev/cloudflare-dns-scheduler:latest` | Compose 使用的镜像 |
 | `LOG_LEVEL` | 否 | `info` | pino 日志级别；日志已脱敏 Cookie/Authorization |
@@ -185,6 +192,31 @@ Caddy 会自动管理 Let's Encrypt 证书并将 HTTP 308 重定向到 HTTPS。�
 - **快速启停**：列表卡片右上角开关直接 PATCH 该目标；停用后不删除配置、不影响 Cloudflare 记录当前值。
 - **删除目标**：只删除 TempoDNS 中的配置与规则，**不会修改或删除 Cloudflare 上的 DNS 记录**。
 
+### 切换日志、1 分钟后 DNS 验证与 Bark 告警
+
+左侧导航 **切换日志**（`/switches`）：
+
+- 顶部统计可按「全部切换 / 验证通过 / 等待验证 / 验证异常 / 切换失败」筛选；每 5 秒自动刷新待验证状态，也可手动刷新。
+- 每个成功切换记录切换前值、实际切换后的值、触发方式、时间与 `日志 #id`；每次切换 60 秒后由调度器自动执行验证（最迟延迟一个调度 tick，默认 20 秒）。
+- **灰云 A / AAAA / CNAME**：同时查询 Cloudflare `https://cloudflare-dns.com/dns-query`（Accept: `application/dns-json`）与 Google `https://dns.google/resolve`。只有**两个解析器都返回期望值**才判定正常；任一解析器返回旧值、空结果、HTTP/超时错误或 DNS RCODE 非 0 均判定异常并展示每个解析器的实际返回。IPv6 按 RFC 5952 规范化、CNAME 忽略大小写与末尾点后再比较。
+- **橙云代理记录**：客户端解析到 Cloudflare 边缘 IP，无法用回源 IP 直接比对；因此只验证公网解析器是否能返回该记录的 A/AAAA 地址。若需严格核对切换后的 IP，请使用灰云记录并配置 TTL 60 秒。
+- 若记录 TTL 设得较大，公共递归 DNS 可能在 60 秒后仍返回旧缓存值；此时验证会如实标记异常并告警，建议定时切换使用 TTL 60 秒。
+- 验证结果会在卡片内展示：`等待验证`（含计划检测时间与倒计时）、`验证通过`（显示两个解析器的返回）、`验证异常`（标红解析器与 observed 值、期望值）、`已被后续切换取代` 或 `未执行验证`（切换失败时）。
+- **Cloudflare 写入失败**：记录切换前值、期望值、失败原因，状态 `Cloudflare 写入失败`，验证状态为未执行；首次失败立即通过 Bark 告警，同一失败周期的重试只写日志并标记「重复失败，已合并通知」，避免短时间连续轰炸手机。
+
+**Bark 配置**（`安全设置 → Bark 手机通知`）：
+
+1. 在 iPhone 安装 Bark App，首页复制测试地址，形如 `https://api.day.app/<device_key>/...`，其中第一段路径为 **Device Key**。
+2. 在 TempoDNS 填写：
+   - **Bark 服务器地址**：默认官方 `https://api.day.app`；自建 Bark 服务器填公网 `http(s)://域名[:端口][/路径前缀]`。为防 SSRF，拒绝 localhost、私网/回环/链路本地 IP、`.local/.internal` 域名、带用户名密码或查询串的 URL。
+   - **Device Key**：至少 8 位的设备密钥，使用 **AES-256-GCM** 加密存储，页面只显示末 4 位；编辑时留空保持原密钥。
+   - **通知分组**：默认为 `TempoDNS`，同组通知在 Bark 内聚合。
+   - **中断级别**：`active`（默认）/ `timeSensitive`（时效性）/ `passive`（静默）/ `critical`（重要警告，需 Bark 授权）。
+   - **启用 Bark 告警** 开关；保存后点击 **发送测试通知**，后端调用已保存配置并提示结果。
+3. 通知内容采用官方 V2 JSON：`POST {server}/push`，请求体包含 `device_key`、`title`、`body`、`group`、`level`、`url`（点击打开 TempoDNS 的切换日志页）。成功响应为 HTTP 200 且 JSON `code=200`；网络错误、超时、非 200 或 Bark 错误码都会写入切换日志的 `barkStatus/barkError` 与审计日志（`bark.failed` / `bark.test_failed`），不记录 Device Key。
+4. 触发条件：Cloudflare 切换失败（每次失败周期首次）、或切换 60 秒后 DNS 验证异常。切换成功且验证通过不推送；Bark 未配置/未启用/重复失败被抑制都会显示在切换日志中。
+5. 参考 Bark 官方文档：<https://bark.day.app/#/en-us/tutorial>、<https://bark.day.app/#/en-us/params>；本项目按 Bark Server V2 API 实现。
+
 ### 仪表盘与审计
 
 - **运行总览**：指标卡（目标数、同步率、24h 更新次数、下一次切换倒计时）、每个目标未来 24 小时时间线（每 5 分钟采样，橙黄色为兜底值、青色/紫色为规则）、接下来切换列表、最近动态、当前本地时钟。前端每 7 秒轮询状态，页面不可见时暂停。
@@ -214,7 +246,7 @@ Caddy 会自动管理 Let's Encrypt 证书并将 HTTP 308 重定向到 HTTPS。�
 | Web 加固 | Helmet CSP（`default-src 'self'`, `script-src 'self'`, 无外部脚本/字体/CDN, `frame-ancestors 'none'`）、HSTS、升级不安全请求、COOP/CORP、`nosniff`、`no-referrer`、API `no-store`、`X-Robots-Tag: noindex` |
 | 日志 | pino 对 Cookie/Authorization/Set-Cookie 脱敏；审计日志严格白名单内容；错误响应不回显堆栈；Cloudflare 错误文案统一映射 |
 | 容器 | 多阶段构建、非 root `node` 用户、`tini` 作为 PID1、只读根文件系统、tmpfs `/tmp`、`cap_drop: ALL`、`no-new-privileges`、PID 限制、内存限制、日志轮转、健康检查 |
-| 供应链 | `package-lock.json` 锁定依赖；GitHub Actions 执行 typecheck + 33 项自动化测试 + 构建 + Docker 构建 |
+| 供应链 | `package-lock.json` 锁定依赖；GitHub Actions 执行 typecheck + 44 项自动化测试 + 构建 + Docker 构建 |
 
 ### 账号恢复
 
@@ -238,7 +270,7 @@ docker run --rm -v tempodns_data:/data -v "$PWD/backups:/backup" alpine \
 ### 本地构建并启动
 
 ```bash
-docker build -t docker.zikl.dev/cloudflare-dns-scheduler:1.0.1 \
+docker build -t docker.zikl.dev/cloudflare-dns-scheduler:1.1.0 \
              -t docker.zikl.dev/cloudflare-dns-scheduler:latest .
 docker compose up -d --force-recreate
 ```
@@ -247,7 +279,7 @@ docker compose up -d --force-recreate
 
 ```bash
 docker login docker.zikl.dev
-docker push docker.zikl.dev/cloudflare-dns-scheduler:1.0.1
+docker push docker.zikl.dev/cloudflare-dns-scheduler:1.1.0
 docker push docker.zikl.dev/cloudflare-dns-scheduler:latest
 ```
 
@@ -255,10 +287,10 @@ docker push docker.zikl.dev/cloudflare-dns-scheduler:latest
 
 ```bash
 docker build \
-  --build-arg VERSION=1.0.1 \
+  --build-arg VERSION=1.1.0 \
   --build-arg VCS_REF="$(git rev-parse --short HEAD)" \
   --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-  -t docker.zikl.dev/cloudflare-dns-scheduler:1.0.1 \
+  -t docker.zikl.dev/cloudflare-dns-scheduler:1.1.0 \
   -t docker.zikl.dev/cloudflare-dns-scheduler:latest .
 ```
 
@@ -292,7 +324,7 @@ docker image prune -f
 ```bash
 npm ci
 npm run typecheck      # 服务端 + 前端 TypeScript 严格检查
-npm test               # Vitest：schedule / crypto / API 集成 / Modal 焦点回归，共 33 项
+npm test               # Vitest：schedule / crypto / DoH 验证 / Bark / API 集成 / Modal 焦点回归，共 44 项
 npm run build          # tsc 服务端 + Vite 前端 -> dist/
 npm start              # 需提供环境变量，见 .env.example
 ```
@@ -308,7 +340,7 @@ PUBLIC_ORIGIN=http://localhost:5173 \
 node dist/server/index.js
 ```
 
-后端测试不访问真实 Cloudflare：`tests/api.test.ts` 注入确定性的 Cloudflare API 替身，覆盖首次初始化与 TOTP 绑定、MFA 登录、恢复码单次使用与重放保护、改密撤销会话、CSRF/Origin/Content-Type 拒绝、限流、凭据加密与无明文回显、目标/规则校验、按时段 PATCH 与回切、漂移修复、失败退避与手动恢复、凭据占用保护、审计日志敏感信息检查。`tests/schedule.test.ts` 覆盖边界包含性、优先级、跨午夜、星期、下一次切换、时间线和 DST；`tests/crypto.test.ts` 覆盖 GCM 篡改检测、Argon2id、RFC 6238 测试向量、恢复码规范化。`tests/modal-focus.test.ts` 在 jsdom 中回归验证：父组件定时重渲染、`busy` 状态切换时，模态框不会抢占用户正在编辑的输入框焦点，并且关闭后正确恢复焦点。
+后端测试不访问真实 Cloudflare：`tests/api.test.ts` 注入确定性的 Cloudflare API 替身，覆盖首次初始化与 TOTP 绑定、MFA 登录、恢复码单次使用与重放保护、改密撤销会话、CSRF/Origin/Content-Type 拒绝、限流、凭据加密与无明文回显、目标/规则校验、按时段 PATCH 与回切、漂移修复、失败退避与手动恢复、凭据占用保护、审计日志敏感信息检查。`tests/schedule.test.ts` 覆盖边界包含性、优先级、跨午夜、星期、下一次切换、时间线和 DST；`tests/crypto.test.ts` 覆盖 GCM 篡改检测、Argon2id、RFC 6238 测试向量、恢复码规范化。`tests/modal-focus.test.ts` 在 jsdom 中回归验证：父组件定时重渲染、`busy` 状态切换时，模态框不会抢占用户正在编辑的输入框焦点，并且关闭后正确恢复焦点。`tests/dns-verifier.test.ts` 覆盖 A/AAAA/CNAME 规范化、全部解析器通过的判定、单解析器旧值/失败/空结果、NXDOMAIN/HTTP 错误、橙云可达性以及 Bark URL 私网/凭据 SSRF 校验。`tests/api.test.ts` 额外覆盖 Bark 密钥加密与测试推送、切换日志落库、59.999s 不提前验证、60s 验证、旧待验证任务被新切换取代、验证异常/单解析器陈旧告警、Cloudflare PATCH 失败立即告警与重试抑制、Bark 投递失败记录。
 
 ---
 
@@ -329,8 +361,11 @@ node dist/server/index.js
 | GET | `/api/integrations/:id/zones` · `/api/integrations/:id/zones/:zoneId/records` | 代理浏览 Cloudflare Zone 与受支持的记录 |
 | GET/POST/PATCH/DELETE | `/api/targets` · `/api/targets/:id` | 目标及规则增删改查 |
 | POST | `/api/targets/:id/apply` | 立即同步（强制读取并按当前期望值写入） |
-| GET | `/api/audit?limit=&offset=&action=` | 分页审计日志（`action` 为前缀，如 `dns.`、`auth.`） |
-| POST | `/api/scheduler` | `{ "paused": true | false }` 暂停/恢复自动调度 |
+| GET | `/api/switches?filter=&limit=&offset=` | 分页切换日志与验证详情；`filter`: `all` / `pending` / `passed` / `verify_failed` / `failed`，同时返回全局统计 |
+| GET/PUT | `/api/notifications/bark` | 读取/保存 Bark 设置；GET 仅返回 Device Key 末 4 位，PUT 留空 `deviceKey` 保持原密钥 |
+| POST | `/api/notifications/bark/test` | 使用已保存配置发送 Bark 测试通知（官方 V2 `/push` JSON） |
+| GET | `/api/audit?limit=&offset=&action=` | 分页审计日志（`action` 为前缀，如 `dns.`、`auth.`、`bark.`；支持下划线完整匹配） |
+| POST | `/api/scheduler` | `{ "paused": true | false }` 暂停/恢复自动调度（已有待验证任务仍会执行） |
 
 ---
 
@@ -352,7 +387,10 @@ cloudflare-dns-scheduler/
 │   │   ├── auth.ts             # Argon2id + TOTP + 恢复码 + 会话 + 锁定
 │   │   ├── crypto.ts           # AES-256-GCM / Base32 / TOTP / 恢复码
 │   │   ├── cloudflare.ts       # Cloudflare API v4 客户端与错误映射
-│   │   ├── scheduler.ts        # 对账、漂移修补、退避、目标级串行队列
+│   │   ├── scheduler.ts        # 对账、漂移修补、退避、切换日志、到期验证、目标级串行队列
+│   │   ├── dns-verifier.ts     # 公网 DoH 验证器（Cloudflare 1.1.1.1 + Google，A/AAAA/CNAME）
+│   │   ├── bark.ts             # Bark V2 客户端、配置加密、URL 校验与发送结果
+│   │   ├── switch-logs.ts      # 切换日志行 → API DTO 映射
 │   │   ├── targets.ts          # 数据模型、记录值规范化、TTL/星期校验
 │   │   ├── db.ts               # SQLite schema、WAL、外键
 │   │   ├── audit.ts            # 审计日志写入与分页
@@ -363,10 +401,10 @@ cloudflare-dns-scheduler/
 │       ├── components/ui.tsx   # Toast、Modal、Toggle、PasswordInput、恢复码等
 │       ├── components/Timeline.tsx
 │       ├── pages/AuthScreens.tsx, Dashboard.tsx, Targets.tsx,
-│       │         Integrations.tsx, Activity.tsx, Settings.tsx
+│       │         Integrations.tsx, Switches.tsx, Activity.tsx, Settings.tsx
 │       └── styles.css          # 深色运营控制台设计系统 + 响应式
 ├── public/favicon.svg
-└── tests/                      # schedule.test.ts · crypto.test.ts · api.test.ts
+└── tests/                      # schedule · crypto · dns-verifier · modal-focus · api (44 tests)
 ```
 
 ---

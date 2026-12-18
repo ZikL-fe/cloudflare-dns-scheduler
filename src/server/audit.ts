@@ -75,12 +75,14 @@ export class AuditLogger {
     const prefix = options.actionPrefix ? `${options.actionPrefix}%` : null;
     let rows: Record<string, unknown>[];
     let totalRow: { c: number } | undefined;
-    if (prefix) {
-      const escaped = options.actionPrefix!.replace(/[%_]/g, '');
-      rows = this.db.prepare('SELECT * FROM audit_logs WHERE action LIKE ? ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?')
-        .all(`${escaped}%`, limit, offset) as Record<string, unknown>[];
-      totalRow = this.db.prepare('SELECT COUNT(*) AS c FROM audit_logs WHERE action LIKE ?')
-        .get(`${escaped}%`) as { c: number } | undefined;
+    if (options.actionPrefix) {
+      // Prefix filters are user input: escape LIKE metacharacters and keep underscores intact.
+      const escaped = options.actionPrefix.replace(/[!%_]/g, (ch) => `!${ch}`);
+      const pattern = `${escaped}%`;
+      rows = this.db.prepare("SELECT * FROM audit_logs WHERE action LIKE ? ESCAPE '!' ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?")
+        .all(pattern, limit, offset) as Record<string, unknown>[];
+      totalRow = this.db.prepare("SELECT COUNT(*) AS c FROM audit_logs WHERE action LIKE ? ESCAPE '!'")
+        .get(pattern) as { c: number } | undefined;
     } else {
       rows = this.db.prepare('SELECT * FROM audit_logs ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?')
         .all(limit, offset) as Record<string, unknown>[];

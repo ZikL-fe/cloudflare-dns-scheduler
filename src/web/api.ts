@@ -16,7 +16,7 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler;
 }
 
-export async function api<T>(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, options: { body?: unknown; csrf?: string | null } = {}): Promise<T> {
+export async function api<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, options: { body?: unknown; csrf?: string | null } = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' };
   const upper = method.toUpperCase();
   if (upper !== 'GET') {

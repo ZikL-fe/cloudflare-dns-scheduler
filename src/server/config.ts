@@ -14,6 +14,8 @@ export interface AppConfig {
   driftCheckMs: number;
   cfApiBase: string;
   cfTimeoutMs: number;
+  dnsVerifyDelayMs: number;
+  barkTimeoutMs: number;
   publicOrigin: string | null;
   logLevel: string;
   staticDir: string | null;
@@ -101,6 +103,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     driftCheckMs: num(env, 'DRIFT_CHECK_SECONDS', 300, 30, 86400) * 1000,
     cfApiBase: (env.CF_API_BASE?.trim() || 'https://api.cloudflare.com/client/v4').replace(/\/+$/, ''),
     cfTimeoutMs: num(env, 'CF_API_TIMEOUT_MS', 12000, 1000, 60000),
+    dnsVerifyDelayMs: num(env, 'DNS_VERIFY_DELAY_SECONDS', 60, 1, 3600) * 1000,
+    barkTimeoutMs: num(env, 'BARK_TIMEOUT_MS', 8000, 1000, 60000),
     publicOrigin,
     logLevel: env.LOG_LEVEL?.trim() || (nodeEnv === 'test' ? 'silent' : 'info'),
     staticDir: null,

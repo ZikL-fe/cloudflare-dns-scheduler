@@ -15,6 +15,9 @@ import { CloudflareClient, CloudflareError } from './cloudflare.js';
 import { HttpError } from './errors.js';
 import { decryptIntegrationToken, getIntegration, getRules, getTarget, normalizeRecordValue, ruleRowToDto, SUPPORTED_TYPES, targetRowToDto, validateTtl, weekdaysMask, type IntegrationRow, type RuleRow, type TargetRow } from './targets.js';
 import { SchedulerService, desiredForTarget, nextTransitionForTarget } from './scheduler.js';
+import { BarkNotifier, BARK_LEVELS } from './bark.js';
+import { DnsVerifier } from './dns-verifier.js';
+import { switchRowToDto, type SwitchLogRow } from './switch-logs.js';
 import { encryptSecret, safeEqual } from './crypto.js';
 import { isValidTimeZone, parseTimeString } from '../shared/schedule.js';
 
@@ -31,6 +34,8 @@ export interface AppServices {
   auth: AuthService;
   cloudflare: CloudflareClient;
   scheduler: SchedulerService;
+  bark: BarkNotifier;
+  verifier: DnsVerifier;
 }
 
 const HEX_ID = /^[a-f0-9]{32}$/i;
@@ -121,15 +126,25 @@ const recoverySchema = z.object({
   password: z.string().min(1).max(256),
   code: z.string().min(1).max(64),
 });
+const barkSchema = z.object({
+  enabled: z.boolean(),
+  serverUrl: z.string().min(1).max(500),
+  deviceKey: z.string().max(512).optional().default(''),
+  group: z.string().max(60).optional().default('TempoDNS'),
+  level: z.enum(BARK_LEVELS).optional().default('active'),
+});
 
 export async function buildApp(config: AppConfig, options: BuildOptions = {}): Promise<{ app: ReturnType<typeof Fastify>; services: AppServices }> {
   const db = openDatabase(config.dbPath);
   const audit = new AuditLogger(db);
   const auth = new AuthService(db, config, audit);
   await auth.init();
-  const cloudflare = new CloudflareClient({ fetchImpl: options.fetchImpl, baseUrl: config.cfApiBase, timeoutMs: config.cfTimeoutMs });
-  const scheduler = new SchedulerService(db, config, cloudflare, audit);
-  const services: AppServices = { db, config, audit, auth, cloudflare, scheduler };
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const cloudflare = new CloudflareClient({ fetchImpl, baseUrl: config.cfApiBase, timeoutMs: config.cfTimeoutMs });
+  const verifier = new DnsVerifier({ fetchImpl, timeoutMs: Math.min(config.cfTimeoutMs, 10_000) });
+  const bark = new BarkNotifier(db, config, { fetchImpl });
+  const scheduler = new SchedulerService(db, config, cloudflare, audit, bark, verifier);
+  const services: AppServices = { db, config, audit, auth, cloudflare, scheduler, bark, verifier };
   const staticDir = options.staticDir ?? config.staticDir;
 
   const app = Fastify({
@@ -722,6 +737,81 @@ export async function buildApp(config: AppConfig, options: BuildOptions = {}): P
       prefix = query.action;
     }
     return audit.list({ limit: Math.trunc(limit), offset: Math.trunc(offset), actionPrefix: prefix });
+  });
+
+  // ---------------- Bark notifications ----------------
+  app.get('/api/notifications/bark', protectedRoute, async () => ({ bark: bark.getSettings() }));
+
+  app.put('/api/notifications/bark', protectedRoute, async (req) => {
+    const session = sessions.get(req)!;
+    const body = parseInput(barkSchema, req.body);
+    const settings = bark.saveSettings(body);
+    audit.log({
+      actor: session.username,
+      action: 'bark.updated',
+      resourceType: 'bark_config',
+      summary: `${settings.enabled ? '启用' : '停用'} Bark 通知，服务器 ${settings.serverUrl}`,
+      metadata: { enabled: settings.enabled, level: settings.level, group: settings.group, deviceKeyChanged: Boolean(body.deviceKey?.trim()) },
+      ip: req.ip,
+    });
+    return { bark: settings };
+  });
+
+  app.post('/api/notifications/bark/test', protectedRoute, async (req) => {
+    const session = sessions.get(req)!;
+    if (!bark.getSettings().configured) throw new HttpError(400, '请先保存 Bark 配置，再发送测试通知', 'bark_not_configured');
+    const result = await bark.send({
+      title: 'TempoDNS · 测试通知',
+      body: `Bark 通知通道测试成功。\n服务器时间：${new Date().toISOString()}\n控制台：${config.publicOrigin ?? 'TempoDNS'}`,
+    }, { force: true });
+    if (result.status === 'failed') {
+      audit.log({ actor: session.username, action: 'bark.test_failed', resourceType: 'bark_config', summary: `Bark 测试通知发送失败：${result.error ?? '未知错误'}`, ip: req.ip });
+      throw new HttpError(502, `Bark 发送失败：${result.error ?? '未知错误'}`, 'bark_failed');
+    }
+    if (result.status !== 'sent') throw new HttpError(400, 'Bark 配置不完整，请先保存 Device Key', 'bark_not_configured');
+    audit.log({ actor: session.username, action: 'bark.tested', resourceType: 'bark_config', summary: 'Bark 测试通知发送成功', ip: req.ip });
+    return { ok: true, message: '测试通知已发送，请检查 Bark App' };
+  });
+
+  // ---------------- DNS switch history & verification ----------------
+  app.get('/api/switches', protectedRoute, async (req) => {
+    const query = req.query as Record<string, string | undefined>;
+    const filter = query.filter ?? 'all';
+    const filters: Record<string, string> = {
+      all: '',
+      failed: "WHERE update_status = 'failed'",
+      pending: "WHERE verify_status = 'pending'",
+      passed: "WHERE verify_status = 'passed'",
+      verify_failed: "WHERE verify_status = 'failed'",
+    };
+    if (!(filter in filters)) throw new HttpError(400, 'filter 过滤条件无效', 'validation_error');
+    const limit = query.limit !== undefined ? Number(query.limit) : 50;
+    const offset = query.offset !== undefined ? Number(query.offset) : 0;
+    if (!Number.isFinite(limit) || limit < 1 || limit > 100) throw new HttpError(400, 'limit 必须在 1–100 之间', 'validation_error');
+    if (!Number.isFinite(offset) || offset < 0) throw new HttpError(400, 'offset 无效', 'validation_error');
+    const where = filters[filter];
+    const rows = db.prepare(`SELECT * FROM switch_logs ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`)
+      .all(Math.trunc(limit), Math.trunc(offset)) as SwitchLogRow[];
+    const totalRow = db.prepare(`SELECT COUNT(*) AS c FROM switch_logs ${where}`).get() as { c: number };
+    const summaryRow = db.prepare(
+      `SELECT COUNT(*) AS total,
+              COALESCE(SUM(CASE WHEN update_status = 'failed' THEN 1 ELSE 0 END), 0) AS update_failed,
+              COALESCE(SUM(CASE WHEN verify_status = 'failed' THEN 1 ELSE 0 END), 0) AS verify_failed,
+              COALESCE(SUM(CASE WHEN verify_status = 'pending' THEN 1 ELSE 0 END), 0) AS verify_pending,
+              COALESCE(SUM(CASE WHEN verify_status = 'passed' THEN 1 ELSE 0 END), 0) AS verify_passed
+       FROM switch_logs`,
+    ).get() as { total: number; update_failed: number; verify_failed: number; verify_pending: number; verify_passed: number };
+    return {
+      entries: rows.map(switchRowToDto),
+      total: Number(totalRow.c),
+      summary: {
+        total: Number(summaryRow.total),
+        updateFailed: Number(summaryRow.update_failed),
+        verifyFailed: Number(summaryRow.verify_failed),
+        verifyPending: Number(summaryRow.verify_pending),
+        verifyPassed: Number(summaryRow.verify_passed),
+      },
+    };
   });
 
   // ---------------- Static SPA ----------------

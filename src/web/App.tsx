@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  ArrowLeftRight,
   Globe2,
   KeyRound,
   LayoutDashboard,
@@ -21,6 +22,7 @@ import { Dashboard } from './pages/Dashboard';
 import { TargetsPage } from './pages/Targets';
 import { IntegrationsPage } from './pages/Integrations';
 import { ActivityPage } from './pages/Activity';
+import { SwitchesPage } from './pages/Switches';
 import { SettingsPage } from './pages/Settings';
 import type { AuthStatus, Navigate, StatusResponse } from './types';
 
@@ -28,8 +30,9 @@ const NAV = [
   { path: '/', label: '运行总览', icon: LayoutDashboard, title: '运行总览', subtitle: '实时掌握每个解析目标的当前状态、同步健康度与下一次切换。' },
   { path: '/targets', label: '解析目标', icon: Globe2, title: '解析目标', subtitle: '为 Cloudflare DNS 记录编排按时区与星期重复的分时切换策略。' },
   { path: '/integrations', label: 'Cloudflare 凭据', icon: KeyRound, title: 'Cloudflare 凭据', subtitle: '安全管理加密存储的 Cloudflare API Token，并测试连通性。' },
+  { path: '/switches', label: '切换日志', icon: ArrowLeftRight, title: '切换日志', subtitle: '查看每次 DNS 切换记录、60 秒后的公网解析验证结果与 Bark 通知状态。' },
   { path: '/activity', label: '操作审计', icon: ScrollText, title: '操作审计', subtitle: '查看登录、配置变更与每一次 DNS 写入的完整审计轨迹。' },
-  { path: '/settings', label: '安全设置', icon: Settings, title: '安全设置', subtitle: '管理管理员密码、恢复码，并确认纵深安全基线。' },
+  { path: '/settings', label: '安全设置', icon: Settings, title: '安全设置', subtitle: '管理管理员密码、恢复码、Bark 通知，并确认纵深安全基线。' },
 ];
 
 function metaFor(path: string) {
@@ -357,13 +360,15 @@ function AppInner() {
             <TargetsPage status={status} csrf={csrf} refreshStatus={refreshStatus} navigate={navigate} />
           ) : activeRoute === '/integrations' ? (
             <IntegrationsPage csrf={csrf} navigate={navigate} refreshStatus={refreshStatus} />
+          ) : activeRoute === '/switches' ? (
+            <SwitchesPage csrf={csrf} navigate={navigate} />
           ) : activeRoute === '/activity' ? (
             <ActivityPage csrf={csrf} />
           ) : activeRoute === '/settings' ? (
             <SettingsPage user={auth.user} csrf={csrf} onLoggedOut={handleLoggedOut} />
           ) : null}
         </main>
-        <footer className="app-footer"><span>TempoDNS v1.0.1</span><span>时间驱动 · 最小权限 · 全链路审计</span></footer>
+        <footer className="app-footer"><span>TempoDNS v1.1.0</span><span>时间驱动 · 最小权限 · 全链路审计</span></footer>
       </div>
     </div>
   );

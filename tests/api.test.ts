@@ -10,10 +10,16 @@ const BOOTSTRAP = 'bootstrap-token-for-tests-0123456789abcdef';
 const GOOD_TOKEN = 'cf-good-token-ABCDEFGHIJKLMNOPQRSTUVWXYZ6789';
 const ZONE_ID = 'b'.repeat(32);
 const RECORD_ID = 'a'.repeat(32);
+const BARK_KEY = 'bark-secret-device-key-ABCDEFGH1234';
+
+type DohOverride = 'error' | 'empty' | string[] | null;
 
 class FakeCloudflare {
   calls: Array<{ method: string; path: string; body: any; auth: string | undefined }> = [];
   failNextPatch = false;
+  barkCalls: Array<Record<string, any>> = [];
+  barkFail = false;
+  dohOverride: { cloudflare: DohOverride; google: DohOverride } = { cloudflare: null, google: null };
   record: any = {
     id: RECORD_ID,
     zone_id: ZONE_ID,
@@ -32,8 +38,31 @@ class FakeCloudflare {
     const method = (init?.method ?? 'GET').toUpperCase();
     const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
-    this.calls.push({ method, path: path + url.search, body, auth });
     const json = (status: number, payload: unknown) => new Response(JSON.stringify(payload), { status, headers: { 'content-type': 'application/json' } });
+
+    // Bark V2 push endpoint used by BarkNotifier.
+    if (url.hostname === 'bark.test' && url.pathname === '/push' && method === 'POST') {
+      this.barkCalls.push(body);
+      if (this.barkFail) return json(200, { code: 500, message: 'mock bark failure', timestamp: Math.floor(Date.now() / 1000) });
+      return json(200, { code: 200, message: 'success', timestamp: Math.floor(Date.now() / 1000) });
+    }
+
+    // Public JSON DoH endpoints used by the post-switch verifier.
+    if ((url.hostname === 'cloudflare-dns.com' || url.hostname === 'dns.google') && method === 'GET') {
+      const key = url.hostname === 'dns.google' ? 'google' : 'cloudflare';
+      const override = this.dohOverride[key];
+      if (override === 'error') return new Response('upstream unavailable', { status: 503 });
+      const queryType = url.searchParams.get('type') ?? 'A';
+      const name = url.searchParams.get('name') ?? '';
+      let values: string[];
+      if (override === 'empty') values = [];
+      else if (Array.isArray(override)) values = override;
+      else values = this.record.name === name && this.record.type === queryType ? [this.record.content] : [];
+      const typeCode = queryType === 'A' ? 1 : queryType === 'CNAME' ? 5 : 28;
+      return json(200, { Status: 0, Answer: values.map((data) => ({ name: `${name}.`, type: typeCode, TTL: 60, data: queryType === 'CNAME' ? `${data}.` : data })) });
+    }
+
+    this.calls.push({ method, path: path + url.search, body, auth });
     if (auth !== `Bearer ${GOOD_TOKEN}`) {
       return json(401, { success: false, errors: [{ code: 10000, message: 'Authentication error' }] });
     }
@@ -239,6 +268,15 @@ describe('TempoDNS API integration', () => {
     expect(res.statusCode).toBe(200);
     targetId = res.json().target.id;
     return { payload, res };
+  }
+
+  async function configureBark(overrides: Record<string, unknown> = {}) {
+    return inject({
+      method: 'PUT',
+      url: '/api/notifications/bark',
+      payload: { enabled: true, serverUrl: 'https://bark.test', deviceKey: BARK_KEY, group: 'TempoDNS-Alerts', level: 'timeSensitive', ...overrides },
+      csrf,
+    });
   }
 
   it('creates targets from live Cloudflare records and validates rules strictly', async () => {
@@ -456,4 +494,194 @@ describe('TempoDNS API integration', () => {
     const bad = await inject({ url: '/api/audit?limit=9999' });
     expect(bad.statusCode).toBe(400);
   });
+  it('configures Bark with an encrypted device key and sends the official V2 test push', async () => {
+    let res = await configureBark({ deviceKey: '' });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().code).toBe('invalid_bark_key');
+
+    res = await configureBark({ serverUrl: 'http://127.0.0.1:28620' });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().code).toBe('invalid_bark_url');
+
+    res = await configureBark();
+    expect(res.statusCode).toBe(200);
+    expect(res.json().bark).toMatchObject({ configured: true, enabled: true, serverUrl: 'https://bark.test', deviceKeyLast4: '1234', group: 'TempoDNS-Alerts', level: 'timeSensitive' });
+    expect(JSON.stringify(res.json())).not.toContain(BARK_KEY);
+
+    const row = services.db.prepare('SELECT * FROM bark_config WHERE id = 1').get() as any;
+    expect(row.device_key_ct).not.toContain(BARK_KEY);
+    expect(row.device_key_ct.length).toBeGreaterThan(20);
+    expect(services.audit.list({ limit: 50 }).entries.map((e) => e.action)).toContain('bark.updated');
+
+    res = await inject({ url: '/api/notifications/bark' });
+    expect(res.statusCode).toBe(200);
+    expect(JSON.stringify(res.json())).not.toContain(BARK_KEY);
+    expect(res.json().bark.configured).toBe(true);
+
+    res = await inject({ method: 'POST', url: '/api/notifications/bark/test', payload: {}, csrf });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().message).toContain('测试通知已发送');
+    expect(cf.barkCalls).toHaveLength(1);
+    expect(cf.barkCalls[0]).toMatchObject({
+      device_key: BARK_KEY,
+      title: 'TempoDNS · 测试通知',
+      group: 'TempoDNS-Alerts',
+      level: 'timeSensitive',
+      url: `${ORIGIN}/switches`,
+    });
+    expect(cf.barkCalls[0].body).toContain('测试成功');
+
+    // Updating the server address without re-entering the key keeps the encrypted key.
+    res = await configureBark({ deviceKey: '', serverUrl: 'https://bark.test/' });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().bark.deviceKeyLast4).toBe('1234');
+
+    cf.barkFail = true;
+    res = await inject({ method: 'POST', url: '/api/notifications/bark/test', payload: {}, csrf });
+    expect(res.statusCode).toBe(502);
+    expect(res.json().error).toContain('Bark 发送失败');
+    expect(services.audit.list({ limit: 100 }).entries.some((e) => e.action === 'bark.test_failed')).toBe(true);
+    expect(JSON.stringify(services.audit.list({ limit: 100 }).entries)).not.toContain(BARK_KEY);
+    expect(JSON.stringify(services.audit.list({ limit: 100 }).entries)).not.toContain('bark-secret-device-key');
+    cf.barkFail = false;
+  });
+
+  it('writes a switch log for every real DNS update and verifies public DNS exactly 60 seconds later', async () => {
+    await configureBark();
+    await createIntegrationAndTarget();
+    const t0 = Date.parse('2026-12-18T08:00:00Z'); // 16:00 Shanghai -> switch to fallback .20
+    const result = await services.scheduler.syncTarget(targetId, { force: true, actor: 'tester', now: t0 });
+    expect(result).toMatchObject({ status: 'updated', value: '198.51.100.20' });
+
+    let res = await inject({ url: '/api/switches' });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().total).toBe(1);
+    expect(res.json().summary).toMatchObject({ total: 1, updateFailed: 0, verifyFailed: 0, verifyPending: 1, verifyPassed: 0 });
+    expect(res.json().entries[0]).toMatchObject({
+      targetId, targetName: '官网解析', recordName: 'app.example.com', recordType: 'A', trigger: 'manual',
+      previousValue: '203.0.113.10', desiredValue: '198.51.100.20', finalValue: '198.51.100.20',
+      updateStatus: 'success', createdAt: t0, verifyStatus: 'pending', verifyDueAt: t0 + 60_000, verifiedAt: null, verifyDetail: null, barkStatus: null,
+    });
+
+    // One minute is not reached: verification must not run yet.
+    expect(await services.scheduler.processDueVerifications(t0 + 59_999)).toEqual([]);
+    res = await inject({ url: '/api/switches' });
+    expect(res.json().entries[0].verifyStatus).toBe('pending');
+    expect(cf.barkCalls).toHaveLength(0);
+
+    const outcomes = await services.scheduler.processDueVerifications(t0 + 60_000);
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]).toMatchObject({ passed: true, verifyStatus: 'passed', barkStatus: 'not_required' });
+    res = await inject({ url: '/api/switches' });
+    const entry = res.json().entries[0];
+    expect(entry).toMatchObject({ verifyStatus: 'passed', verifiedAt: t0 + 60_000, barkStatus: 'not_required' });
+    expect(entry.verifyDetail.passed).toBe(true);
+    expect(entry.verifyDetail.expected).toBe('198.51.100.20');
+    expect(entry.verifyDetail.resolvers).toHaveLength(2);
+    for (const resolver of entry.verifyDetail.resolvers) {
+      expect(resolver.passed).toBe(true);
+      expect(resolver.observed).toContain('198.51.100.20');
+      expect(resolver.error).toBeNull();
+    }
+    expect(res.json().summary).toMatchObject({ verifyPassed: 1, verifyPending: 0, verifyFailed: 0 });
+    expect(cf.barkCalls).toHaveLength(0); // successful verification sends no alert
+    expect(services.audit.list({ limit: 50, actionPrefix: 'dns.verify_passed' }).entries).toHaveLength(1);
+
+    // Two more real PATCHes before the second timer is due: each earlier pending check is superseded.
+    cf.record.content = '192.0.2.99';
+    const second = await services.scheduler.syncTarget(targetId, { force: true, actor: 'tester', now: t0 + 10_000 });
+    expect(second.status).toBe('updated');
+    cf.record.content = '192.0.2.88';
+    const newer = await services.scheduler.syncTarget(targetId, { force: true, actor: 'tester', now: t0 + 20_000 });
+    expect(newer.status).toBe('updated');
+    const rows = services.db.prepare('SELECT id, verify_status FROM switch_logs ORDER BY id ASC').all() as Array<{ id: number; verify_status: string }>;
+    expect(rows.map((r) => r.verify_status)).toEqual(['passed', 'superseded', 'pending']);
+    const dueOutcomes = await services.scheduler.processDueVerifications(t0 + 80_000);
+    expect(dueOutcomes).toHaveLength(1);
+    expect(dueOutcomes[0]).toMatchObject({ logId: rows[2].id, passed: true });
+  });
+
+  it('alerts via Bark when post-switch DNS is wrong, requires all resolvers to pass, and reports delivery failures', async () => {
+    await configureBark();
+    await createIntegrationAndTarget();
+    const t0 = Date.parse('2026-12-18T08:00:00Z');
+    let result = await services.scheduler.syncTarget(targetId, { force: true, actor: 'tester', now: t0 });
+    expect(result.status).toBe('updated');
+
+    cf.dohOverride = { cloudflare: ['203.0.113.10'], google: ['203.0.113.10'] };
+    let outcomes = await services.scheduler.processDueVerifications(t0 + 60_000);
+    expect(outcomes[0]).toMatchObject({ passed: false, verifyStatus: 'failed', barkStatus: 'sent' });
+    let res = await inject({ url: '/api/switches' });
+    let entry = res.json().entries[0];
+    expect(entry).toMatchObject({ verifyStatus: 'failed', verifiedAt: t0 + 60_000, barkStatus: 'sent', verifyDetail: { passed: false, expected: '198.51.100.20' } });
+    expect(entry.verifyDetail.resolvers).toHaveLength(2);
+    for (const resolver of entry.verifyDetail.resolvers) {
+      expect(resolver.passed).toBe(false);
+      expect(resolver.observed).toEqual(['203.0.113.10']);
+    }
+    expect(cf.barkCalls).toHaveLength(1);
+    expect(cf.barkCalls[0]).toMatchObject({ device_key: BARK_KEY, title: 'TempoDNS · DNS 切换后验证异常', group: 'TempoDNS-Alerts', level: 'timeSensitive', url: `${ORIGIN}/switches` });
+    expect(cf.barkCalls[0].body).toContain('app.example.com（A）');
+    expect(cf.barkCalls[0].body).toContain('期望值：198.51.100.20');
+    expect(cf.barkCalls[0].body).toContain('203.0.113.10');
+    expect(services.audit.list({ limit: 50, actionPrefix: 'dns.verify_failed' }).entries).toHaveLength(1);
+
+    // Next morning one resolver is correct and the other still returns stale data: overall must fail and alert.
+    cf.dohOverride = { cloudflare: null, google: ['198.51.100.20'] };
+    const t1 = Date.parse('2026-12-19T00:00:00Z'); // 08:00 Shanghai -> .10
+    result = await services.scheduler.syncTarget(targetId, { force: true, actor: 'tester', now: t1 });
+    expect(result).toMatchObject({ status: 'updated', value: '203.0.113.10' });
+    outcomes = await services.scheduler.processDueVerifications(t1 + 60_000);
+    expect(outcomes[0]).toMatchObject({ passed: false, barkStatus: 'sent' });
+    res = await inject({ url: '/api/switches?filter=verify_failed' });
+    expect(res.json().total).toBe(2);
+    expect(res.json().entries[0].verifyDetail.resolvers.map((r: any) => r.passed)).toEqual(expect.arrayContaining([true, false]));
+    expect(cf.barkCalls).toHaveLength(2);
+
+    // A PATCH failure writes a failed switch log and alerts once per failure streak; retry is logged without duplicate push.
+    cf.dohOverride = { cloudflare: null, google: null };
+    const t2 = Date.parse('2026-12-19T08:00:00Z'); // back to fallback .20
+    cf.failNextPatch = true;
+    result = await services.scheduler.syncTarget(targetId, { force: true, actor: 'tester', now: t2 });
+    expect(result.status).toBe('failed');
+    expect(cf.barkCalls).toHaveLength(3);
+    expect(cf.barkCalls[2]).toMatchObject({ device_key: BARK_KEY, title: 'TempoDNS · DNS 切换失败', group: 'TempoDNS-Alerts', level: 'timeSensitive', url: `${ORIGIN}/switches` });
+    expect(cf.barkCalls[2].body).toContain('目标：官网解析');
+    expect(cf.barkCalls[2].body).toContain('记录：app.example.com（A）');
+    expect(cf.barkCalls[2].body).toContain('期望值：198.51.100.20');
+    expect(cf.barkCalls[2].body).toContain('当前值：203.0.113.10');
+    expect(cf.barkCalls[2].body).toContain('触发：手动立即同步');
+
+    cf.failNextPatch = true;
+    result = await services.scheduler.syncTarget(targetId, { force: false, now: t2 + 20_000 });
+    expect(result.status).toBe('failed');
+    expect(cf.barkCalls).toHaveLength(3); // retry in same streak is suppressed
+    res = await inject({ url: '/api/switches?filter=failed' });
+    expect(res.json().total).toBe(2);
+    expect(res.json().entries[0]).toMatchObject({ updateStatus: 'failed', verifyStatus: 'skipped', barkStatus: 'suppressed' });
+    expect(res.json().entries[1]).toMatchObject({ updateStatus: 'failed', verifyStatus: 'skipped', barkStatus: 'sent', previousValue: '203.0.113.10', desiredValue: '198.51.100.20', finalValue: null, createdAt: t2 });
+    expect(res.json().entries[1].errorMessage).toContain('Cloudflare API');
+    expect(res.json().summary).toMatchObject({ updateFailed: 2, verifyFailed: 2, verifyPassed: 0, verifyPending: 0 });
+
+    expect((await inject({ url: '/api/switches?filter=bogus' })).statusCode).toBe(400);
+    expect(JSON.stringify(services.audit.list({ limit: 200 }).entries)).not.toContain(BARK_KEY);
+  });
+
+  it('records a failed Bark delivery on the switch log and in the audit trail', async () => {
+    await configureBark();
+    await createIntegrationAndTarget();
+    cf.failNextPatch = true;
+    cf.barkFail = true;
+    const t0 = Date.parse('2026-12-18T08:00:00Z');
+    const result = await services.scheduler.syncTarget(targetId, { force: true, actor: 'tester', now: t0 });
+    expect(result.status).toBe('failed');
+    expect(cf.barkCalls).toHaveLength(1);
+    const res = await inject({ url: '/api/switches?filter=failed' });
+    expect(res.json().entries[0]).toMatchObject({ updateStatus: 'failed', barkStatus: 'failed' });
+    expect(res.json().entries[0].barkError).toContain('Bark 返回错误：mock bark failure');
+    const audits = services.audit.list({ limit: 100 });
+    expect(audits.entries.some((e) => e.action === 'bark.failed')).toBe(true);
+    expect(JSON.stringify(audits)).not.toContain(BARK_KEY);
+  });
+
 });

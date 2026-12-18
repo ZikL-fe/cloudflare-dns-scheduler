@@ -114,3 +114,65 @@ export interface EnrollmentBundle {
   otpauthUri: string;
   qrDataUrl: string;
 }
+
+export type BarkLevel = 'active' | 'timeSensitive' | 'passive' | 'critical';
+
+export interface BarkSettings {
+  configured: boolean;
+  enabled: boolean;
+  serverUrl: string;
+  deviceKeyLast4: string | null;
+  group: string;
+  level: BarkLevel;
+  updatedAt: number | null;
+}
+
+export interface DnsResolverCheck {
+  resolver: string;
+  endpoint: string;
+  passed: boolean;
+  observed: string[];
+  error: string | null;
+}
+
+export interface DnsVerificationDetail {
+  passed: boolean;
+  checkedAt: number;
+  recordName: string;
+  recordType: string;
+  proxied: boolean;
+  queryType: string;
+  expected: string;
+  resolvers: DnsResolverCheck[];
+}
+
+export interface SwitchLogEntry {
+  id: number;
+  targetId: string;
+  targetName: string;
+  recordName: string;
+  recordType: string;
+  proxied: boolean;
+  trigger: 'schedule' | 'manual' | string;
+  previousValue: string | null;
+  desiredValue: string;
+  finalValue: string | null;
+  updateStatus: 'success' | 'failed' | string;
+  errorMessage: string | null;
+  createdAt: number;
+  verifyStatus: 'pending' | 'passed' | 'failed' | 'skipped' | 'superseded' | string;
+  verifyDueAt: number | null;
+  verifiedAt: number | null;
+  verifyDetail: DnsVerificationDetail | null;
+  barkStatus: string | null;
+  barkError: string | null;
+  updatedAt: number;
+}
+
+export interface SwitchSummary {
+  total: number;
+  updateFailed: number;
+  verifyFailed: number;
+  verifyPending: number;
+  verifyPassed: number;
+}
