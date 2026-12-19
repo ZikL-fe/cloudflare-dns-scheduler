@@ -15,6 +15,8 @@ export interface BarkPublicSettings {
   deviceKeyLast4: string | null;
   group: string;
   level: BarkLevel;
+  successLevel: BarkLevel;
+  failureLevel: BarkLevel;
   updatedAt: number | null;
 }
 
@@ -24,11 +26,14 @@ export interface BarkSettingsInput {
   deviceKey?: string;
   group?: string;
   level?: string;
+  successLevel?: string;
+  failureLevel?: string;
 }
 
 export interface BarkMessage {
   title: string;
   body: string;
+  level?: BarkLevel;
 }
 
 export type BarkDeliveryStatus = 'sent' | 'failed' | 'disabled' | 'not_configured';
@@ -49,6 +54,8 @@ interface BarkRow {
   device_key_last4: string;
   group_name: string;
   level: string;
+  success_level: string;
+  failure_level: string;
   updated_at: number;
 }
 
@@ -101,8 +108,12 @@ function validateDeviceKey(raw: string): string {
   return key;
 }
 
-function normalizeLevel(raw: string | undefined): BarkLevel {
-  const level = (raw ?? 'active').trim();
+function isBarkLevel(raw: string | undefined): raw is BarkLevel {
+  return raw !== undefined && (BARK_LEVELS as readonly string[]).includes(raw);
+}
+
+function normalizeLevel(raw: string | undefined, fallback: BarkLevel = 'active'): BarkLevel {
+  const level = (raw ?? fallback).trim();
   if (!(BARK_LEVELS as readonly string[]).includes(level)) {
     throw new HttpError(400, `Bark level 必须是 ${BARK_LEVELS.join(' / ')} 之一`, 'invalid_bark_level');
   }
@@ -135,15 +146,20 @@ export class BarkNotifier {
   getSettings(): BarkPublicSettings {
     const row = this.getRow();
     if (!row) {
-      return { configured: false, enabled: false, serverUrl: 'https://api.day.app', deviceKeyLast4: null, group: 'TempoDNS', level: 'active', updatedAt: null };
+      return { configured: false, enabled: false, serverUrl: 'https://api.day.app', deviceKeyLast4: null, group: 'TempoDNS', level: 'timeSensitive', successLevel: 'active', failureLevel: 'timeSensitive', updatedAt: null };
     }
+    const legacyLevel: BarkLevel = isBarkLevel(row.level) ? row.level : 'timeSensitive';
+    const successLevel: BarkLevel = isBarkLevel(row.success_level) ? row.success_level : 'active';
+    const failureLevel: BarkLevel = isBarkLevel(row.failure_level) ? row.failure_level : legacyLevel;
     return {
       configured: true,
       enabled: row.enabled === 1,
       serverUrl: row.server_url,
       deviceKeyLast4: row.device_key_last4,
       group: row.group_name,
-      level: (BARK_LEVELS as readonly string[]).includes(row.level) ? (row.level as BarkLevel) : 'active',
+      level: failureLevel,
+      successLevel,
+      failureLevel,
       updatedAt: row.updated_at,
     };
   }
@@ -152,7 +168,14 @@ export class BarkNotifier {
     const existing = this.getRow();
     const serverUrl = normalizeBarkServerUrl(input.serverUrl);
     const group = normalizeGroup(input.group);
-    const level = normalizeLevel(input.level);
+    const existingSuccess = existing && isBarkLevel(existing.success_level) ? existing.success_level : undefined;
+    const existingFailure = existing && isBarkLevel(existing.failure_level)
+      ? existing.failure_level
+      : existing && isBarkLevel(existing.level)
+        ? existing.level
+        : undefined;
+    const successLevel = normalizeLevel(input.successLevel ?? existingSuccess, 'active');
+    const failureLevel = normalizeLevel(input.failureLevel ?? input.level ?? existingFailure, 'timeSensitive');
     const newDeviceKey = (input.deviceKey ?? '').trim();
     let encrypted = existing
       ? { ct: existing.device_key_ct, iv: existing.device_key_iv, tag: existing.device_key_tag }
@@ -171,14 +194,16 @@ export class BarkNotifier {
     }
     const now = Date.now();
     this.db.prepare(
-      `INSERT INTO bark_config (id, enabled, server_url, device_key_ct, device_key_iv, device_key_tag, device_key_last4, group_name, level, updated_at)
-       VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO bark_config (id, enabled, server_url, device_key_ct, device_key_iv, device_key_tag, device_key_last4, group_name, level, success_level, failure_level, updated_at)
+       VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          enabled = excluded.enabled, server_url = excluded.server_url,
          device_key_ct = excluded.device_key_ct, device_key_iv = excluded.device_key_iv,
          device_key_tag = excluded.device_key_tag, device_key_last4 = excluded.device_key_last4,
-         group_name = excluded.group_name, level = excluded.level, updated_at = excluded.updated_at`,
-    ).run(input.enabled ? 1 : 0, serverUrl, encrypted.ct, encrypted.iv, encrypted.tag, last4, group, level, now);
+         group_name = excluded.group_name, level = excluded.level,
+         success_level = excluded.success_level, failure_level = excluded.failure_level,
+         updated_at = excluded.updated_at`,
+    ).run(input.enabled ? 1 : 0, serverUrl, encrypted.ct, encrypted.iv, encrypted.tag, last4, group, failureLevel, successLevel, failureLevel, now);
     return this.getSettings();
   }
 
@@ -187,7 +212,7 @@ export class BarkNotifier {
    * POST {server}/push  JSON { device_key, title, body, group, level, url? }.
    * `force` lets the administrator test a saved configuration while notifications are disabled.
    */
-  async send(message: BarkMessage, options: { force?: boolean } = {}): Promise<BarkDeliveryResult> {
+  async send(message: BarkMessage, options: { force?: boolean; kind?: 'success' | 'failure' | 'test' } = {}): Promise<BarkDeliveryResult> {
     const row = this.getRow();
     if (!row || !row.device_key_ct) return { status: 'not_configured' };
     if (row.enabled !== 1 && !options.force) return { status: 'disabled' };
@@ -197,12 +222,24 @@ export class BarkNotifier {
     } catch {
       return { status: 'failed', error: 'Bark Device Key 解密失败，请在网页中重新保存 Bark 配置' };
     }
+    let level: BarkLevel;
+    try {
+      const rawLevel = message.level
+        ?? (options.kind === 'success' || options.kind === 'test'
+          ? (isBarkLevel(row.success_level) ? row.success_level : 'active')
+          : options.kind === 'failure'
+            ? (isBarkLevel(row.failure_level) ? row.failure_level : (isBarkLevel(row.level) ? row.level : 'timeSensitive'))
+            : (isBarkLevel(row.level) ? row.level : (isBarkLevel(row.failure_level) ? row.failure_level : 'active')));
+      level = normalizeLevel(rawLevel);
+    } catch {
+      level = 'active';
+    }
     const payload: Record<string, unknown> = {
       device_key: deviceKey,
       title: message.title.slice(0, 120),
       body: message.body.slice(0, 1600),
       group: row.group_name || 'TempoDNS',
-      level: (BARK_LEVELS as readonly string[]).includes(row.level) ? row.level : 'active',
+      level,
     };
     if (this.config.publicOrigin) payload.url = `${this.config.publicOrigin}/switches`;
     try {

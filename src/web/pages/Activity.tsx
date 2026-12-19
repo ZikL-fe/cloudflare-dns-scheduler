@@ -11,6 +11,7 @@ import {
 import { api, errorMessage } from '../api';
 import { auditMeta, type AuditTone } from '../auditMeta';
 import { ErrorAlert, Spinner } from '../components/ui';
+import { Tabs, TabsList, TabsTrigger } from '../components/ui/tabs';
 import { formatDateTime, relativeTime } from '../format';
 import type { AuditEntry } from '../types';
 
@@ -86,14 +87,20 @@ export function ActivityPage({ csrf: _csrf }: { csrf: string }) {
         </button>
       </div>
 
-      <div className="filter-bar" role="group" aria-label="按事件类型筛选">
-        {FILTERS.map((item) => (
-          <button key={item.value} type="button" className={`filter-chip ${filter === item.value ? 'active' : ''}`} aria-pressed={filter === item.value} onClick={() => setFilter(item.value)}>
-            {item.label}
-          </button>
-        ))}
+      <Tabs
+        value={filter || 'all'}
+        onValueChange={(next) => setFilter(next === 'all' ? '' : next)}
+        className="filter-bar"
+      >
+        <TabsList className="filter-tabs-list" aria-label="按事件类型筛选">
+          {FILTERS.map((item) => (
+            <TabsTrigger key={item.value || 'all'} value={item.value || 'all'} className={`filter-chip ${filter === item.value ? 'active' : ''}`}>
+              {item.label}
+            </TabsTrigger>
+          ))}
+        </TabsList>
         <span className="filter-count">共 {total} 条</span>
-      </div>
+      </Tabs>
 
       {error ? <ErrorAlert>{error}</ErrorAlert> : null}
 

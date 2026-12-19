@@ -3,12 +3,11 @@ import {
   useCallback,
   useContext,
   useEffect,
-  useId,
   useRef,
   useState,
   type ReactNode,
 } from 'react';
-import { createPortal } from 'react-dom';
+import { toast } from 'sonner';
 import {
   AlertCircle,
   AlertTriangle,
@@ -23,43 +22,28 @@ import {
   X,
 } from 'lucide-react';
 import type { Notify } from '../types';
+import { Button } from './ui/button';
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from './ui/dialog';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
+import { Toaster } from './ui/sonner';
+import { Switch } from './ui/switch';
 
-// ---------- Toasts ----------
+// ---------- Toasts (shadcn/ui Sonner) ----------
 const ToastContext = createContext<Notify>(() => undefined);
 export const useToast = (): Notify => useContext(ToastContext);
 
-interface ToastItem {
-  id: number;
-  type: 'success' | 'error' | 'info';
-  message: string;
-}
-
 export function ToastProvider({ children }: { children: ReactNode }) {
-  const [items, setItems] = useState<ToastItem[]>([]);
-  const count = useRef(0);
-  const dismiss = useCallback((id: number) => setItems((prev) => prev.filter((t) => t.id !== id)), []);
   const notify = useCallback<Notify>((type, message) => {
-    const id = ++count.current;
-    setItems((prev) => [...prev.slice(-3), { id, type, message }]);
-    window.setTimeout(() => dismiss(id), type === 'error' ? 6000 : 4200);
-  }, [dismiss]);
+    const options = { duration: type === 'error' ? 6000 : 4200 };
+    if (type === 'success') toast.success(message, options);
+    else if (type === 'error') toast.error(message, options);
+    else toast.info(message, options);
+  }, []);
+
   return (
     <ToastContext.Provider value={notify}>
       {children}
-      <div className="toast-region" aria-live="polite" aria-atomic="false">
-        {items.map((item) => {
-          const Icon = item.type === 'success' ? CheckCircle2 : item.type === 'error' ? AlertCircle : Info;
-          return (
-            <div key={item.id} className={`toast toast-${item.type}`} role={item.type === 'error' ? 'alert' : 'status'}>
-              <Icon size={18} aria-hidden="true" />
-              <span>{item.message}</span>
-              <button type="button" className="toast-close" aria-label="关闭通知" onClick={() => dismiss(item.id)}>
-                <X size={16} aria-hidden="true" />
-              </button>
-            </div>
-          );
-        })}
-      </div>
+      <Toaster closeButton position="bottom-right" containerAriaLabel="系统通知" />
     </ToastContext.Provider>
   );
 }
@@ -88,6 +72,7 @@ export function Spinner({ size = 18, className = '' }: { size?: number; classNam
   return <LoaderCircle size={size} className={`spin ${className}`} aria-hidden="true" />;
 }
 
+/** Accessible on/off switch powered by the shadcn/ui Switch (Radix). */
 export function Toggle({
   checked,
   onChange,
@@ -102,18 +87,59 @@ export function Toggle({
   id?: string;
 }) {
   return (
-    <button
+    <Switch
       id={id}
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      className={`toggle ${checked ? 'is-on' : ''}`}
+      checked={checked}
+      onCheckedChange={onChange}
       disabled={disabled}
-      onClick={() => onChange(!checked)}
-    >
-      <span className="toggle-thumb" />
-    </button>
+      aria-label={label}
+    />
+  );
+}
+
+export interface SelectOption {
+  value: string;
+  label: string;
+  disabled?: boolean;
+}
+
+/**
+ * TempoDNS select field on top of the shadcn/ui Select (Radix). Radix renders
+ * the trigger/listbox in a portal, so it also works inside the target editor
+ * Dialog without clipping. An empty value displays the placeholder.
+ */
+export function SelectField({
+  id,
+  value,
+  onChange,
+  options,
+  placeholder = '请选择',
+  disabled = false,
+  className = '',
+  ariaLabel,
+}: {
+  id?: string;
+  value: string;
+  onChange: (value: string) => void;
+  options: SelectOption[];
+  placeholder?: string;
+  disabled?: boolean;
+  className?: string;
+  ariaLabel?: string;
+}) {
+  return (
+    <Select value={value === '' ? undefined : value} onValueChange={onChange} disabled={disabled}>
+      <SelectTrigger id={id} className={className} aria-label={ariaLabel}>
+        <SelectValue placeholder={placeholder} />
+      </SelectTrigger>
+      <SelectContent>
+        {options.map((option) => (
+          <SelectItem key={option.value} value={option.value} disabled={option.disabled}>
+            {option.label}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
   );
 }
 
@@ -180,14 +206,14 @@ export function CopyButton({ text, label = '复制', className = '' }: { text: s
     }
   };
   return (
-    <button type="button" className={`btn btn-ghost btn-sm ${className}`} onClick={() => void copy()} aria-label={copied ? '已复制' : label}>
+    <Button type="button" variant="ghost" size="sm" className={className} onClick={() => void copy()} aria-label={copied ? '已复制' : label}>
       {copied ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
       <span>{copied ? '已复制' : label}</span>
-    </button>
+    </Button>
   );
 }
 
-// ---------- Modal ----------
+// ---------- Modal (shadcn/ui Dialog) ----------
 export function Modal({
   title,
   subtitle,
@@ -203,86 +229,68 @@ export function Modal({
   wide?: boolean;
   busy?: boolean;
 }) {
-  const titleId = useId();
-  const dialogRef = useRef<HTMLDivElement>(null);
-  // Keep the latest callbacks in refs. They must never be effect dependencies: parent pages
-  // pass inline callbacks and re-render periodically, which previously re-ran this effect,
-  // restored old focus and stole focus back to the first field every second while typing.
+  // Keep callbacks in refs so parent polling/clock renders never restart Radix's
+  // open-focus lifecycle or pull focus away from a field being edited.
   const onCloseRef = useRef(onClose);
   const busyRef = useRef(busy);
+  // Capture the opener before Radix moves focus into the dialog. Radix normally
+  // restores it on close; doing it on unmount as well covers parents that
+  // remove the dialog immediately (for example after a successful save).
+  const openerRef = useRef<HTMLElement | null>(
+    typeof document !== 'undefined' && document.activeElement instanceof HTMLElement ? document.activeElement : null,
+  );
   onCloseRef.current = onClose;
   busyRef.current = busy;
 
-  // Mount-only lifecycle: lock scroll, install keyboard handling and perform initial focus once.
-  useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !busyRef.current) {
-        event.preventDefault();
-        onCloseRef.current();
-        return;
-      }
-      if (event.key === 'Tab' && dialogRef.current) {
-        const nodes = dialogRef.current.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])');
-        const visible = Array.from(nodes).filter((n) => n.offsetParent !== null);
-        if (visible.length === 0) {
-          event.preventDefault();
-          return;
-        }
-        const first = visible[0];
-        const last = visible[visible.length - 1];
-        const active = document.activeElement;
-        if (!dialogRef.current.contains(active)) {
-          event.preventDefault();
-          (event.shiftKey ? last : first).focus();
-        } else if (event.shiftKey && active === first) {
-          event.preventDefault();
-          last.focus();
-        } else if (!event.shiftKey && active === last) {
-          event.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    document.addEventListener('keydown', onKey);
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    const timer = window.setTimeout(() => {
-      // If the user already focused a control inside the dialog, leave it untouched.
-      if (dialogRef.current?.contains(document.activeElement)) return;
-      const auto = dialogRef.current?.querySelector<HTMLElement>('[data-autofocus="true"]')
-        ?? dialogRef.current?.querySelector<HTMLElement>('input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])');
-      auto?.focus({ preventScroll: true });
-    }, 40);
-    return () => {
-      document.removeEventListener('keydown', onKey);
-      document.body.style.overflow = prevOverflow;
-      window.clearTimeout(timer);
-      if (previous?.isConnected) previous.focus({ preventScroll: true });
-    };
+  useEffect(() => () => {
+    const opener = openerRef.current;
+    if (opener?.isConnected) opener.focus({ preventScroll: true });
   }, []);
 
-  return createPortal(
-    <div
-      className="modal-backdrop"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) onClose();
+  return (
+    <Dialog
+      open
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && !busyRef.current) onCloseRef.current();
       }}
     >
-      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={titleId} className={`modal-card ${wide ? 'modal-wide' : ''}`}>
+      <DialogContent
+        className={`modal-card ${wide ? 'modal-wide' : ''}`}
+        showCloseButton={false}
+        onEscapeKeyDown={(event) => {
+          if (busyRef.current) event.preventDefault();
+        }}
+        onPointerDownOutside={(event) => {
+          if (busyRef.current) event.preventDefault();
+        }}
+        onOpenAutoFocus={(event) => {
+          // Prefer the editor's first field (or explicit autofocus target) over
+          // the header close button. Radix still traps Tab and restores focus.
+          const content = (event.currentTarget as HTMLElement | null)?.querySelector<HTMLElement>('.modal-content');
+          if (!content) return;
+          const target = content.querySelector<HTMLElement>('[data-autofocus="true"]:not([disabled])')
+            ?? Array.from(content.querySelectorAll<HTMLElement>('input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])'))
+              .find((node) => node.offsetParent !== null);
+          if (target) {
+            event.preventDefault();
+            target.focus({ preventScroll: true });
+          }
+        }}
+      >
         <header className="modal-head">
           <div>
-            <h2 id={titleId}>{title}</h2>
-            {subtitle ? <p>{subtitle}</p> : null}
+            <DialogTitle>{title}</DialogTitle>
+            {subtitle ? <DialogDescription>{subtitle}</DialogDescription> : null}
           </div>
-          <button type="button" className="icon-btn" onClick={onClose} disabled={busy} aria-label="关闭对话框">
-            <X size={20} aria-hidden="true" />
-          </button>
+          <DialogClose asChild>
+            <button type="button" className="icon-btn" disabled={busy} aria-label="关闭对话框">
+              <X size={20} aria-hidden="true" />
+            </button>
+          </DialogClose>
         </header>
         <div className="modal-content">{children}</div>
-      </div>
-    </div>,
-    document.body,
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -312,11 +320,11 @@ export function ConfirmDialog({
         <div className="confirm-text">{description}</div>
       </div>
       <div className="modal-actions">
-        <button type="button" className="btn btn-secondary" onClick={onCancel} disabled={busy}>取消</button>
-        <button type="button" className={`btn ${danger ? 'btn-danger' : 'btn-primary'}`} onClick={onConfirm} disabled={busy}>
+        <Button type="button" variant="secondary" onClick={onCancel} disabled={busy}>取消</Button>
+        <Button type="button" variant={danger ? 'destructive' : 'default'} onClick={onConfirm} disabled={busy}>
           {busy ? <Spinner size={17} /> : null}
           {confirmLabel}
-        </button>
+        </Button>
       </div>
     </Modal>
   );
@@ -361,13 +369,13 @@ export function RecoveryCodes({ codes }: { codes: string[] }) {
         ))}
       </div>
       <div className="recovery-actions">
-        <button type="button" className="btn btn-secondary btn-sm" onClick={() => void copyAll()}>
+        <Button type="button" variant="secondary" size="sm" onClick={() => void copyAll()}>
           {copied ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
           {copied ? '已复制全部' : '复制全部'}
-        </button>
-        <button type="button" className="btn btn-secondary btn-sm" onClick={download}>
+        </Button>
+        <Button type="button" variant="secondary" size="sm" onClick={download}>
           <Download size={15} aria-hidden="true" /> 下载 TXT
-        </button>
+        </Button>
       </div>
     </div>
   );

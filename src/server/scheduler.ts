@@ -3,7 +3,7 @@ import type { AppConfig } from './config.js';
 import type { Db } from './db.js';
 import { maskToWeekdays } from './db.js';
 import type { AuditLogger } from './audit.js';
-import type { BarkNotifier } from './bark.js';
+import type { BarkMessage, BarkNotifier } from './bark.js';
 import type { DnsVerificationResult, DnsVerifier } from './dns-verifier.js';
 import { computeDesired, findNextTransition, type ScheduleRuleLike, type DesiredState } from '../shared/schedule.js';
 import { decryptIntegrationToken, getIntegration, getRules, getTarget, normalizeRecordValue, type RuleRow, type TargetRow } from './targets.js';
@@ -243,7 +243,7 @@ export class SchedulerService {
           `UPDATE targets SET last_value = ?, last_checked_at = ?, last_applied_at = ?, last_error = NULL,
            failure_count = 0, next_retry_at = 0 WHERE id = ?`,
         ).run(finalValue, now, now, target.id);
-        this.recordSuccessfulSwitch(target, desired.value, liveValue, finalValue, trigger, now);
+        const switchLogId = this.recordSuccessfulSwitch(target, desired.value, liveValue, finalValue, trigger, now);
         const ruleText = desired.source === 'rule' && desired.ruleLabel ? `（规则：${desired.ruleLabel}）` : '（兜底值）';
         this.audit.log({
           actor,
@@ -264,6 +264,18 @@ export class SchedulerService {
             verifyInSeconds: Math.round(this.config.dnsVerifyDelayMs / 1000),
           },
         });
+        try {
+          const delivery = await this.sendAlert('success', {
+            title: 'TempoDNS · DNS 切换成功',
+            body: this.successBody(target, liveValue, finalValue, trigger, now),
+          }, 'switch_success', switchLogId);
+          if (switchLogId !== null) {
+            this.db.prepare('UPDATE switch_logs SET bark_status = ?, bark_error = ?, updated_at = ? WHERE id = ?')
+              .run(delivery.status, delivery.error, now, switchLogId);
+          }
+        } catch (error) {
+          console.error('[scheduler] failed to persist success notification status', error instanceof Error ? error.name : 'unknown');
+        }
         return { targetId, status: 'updated', desired: desired.value, value: finalValue, ruleLabel: desired.ruleLabel };
       }
 
@@ -360,23 +372,77 @@ export class SchedulerService {
     let barkStatus = 'not_required';
     let barkError: string | null = null;
     if (previousFailures === 0) {
-      const delivery = await this.bark.send({
+      const delivery = await this.sendAlert('failure', {
         title: 'TempoDNS · DNS 切换失败',
         body: this.failureBody(target, context, message, now),
-      });
+      }, 'switch_failure', logId);
       barkStatus = delivery.status;
-      barkError = delivery.error ?? null;
-      if (delivery.status === 'failed') {
-        this.audit.log({ actor: 'system', action: 'bark.failed', resourceType: 'switch_log', resourceId: logId === null ? null : String(logId), summary: `Bark 告警发送失败：${delivery.error ?? '未知错误'}`, metadata: { kind: 'switch_failure', switchLogId: logId } });
-      }
+      barkError = delivery.error;
     } else {
       // Repeated attempts in the same failure streak stay in the log, but do not spam the phone.
       barkStatus = 'suppressed';
     }
     if (logId !== null) {
-      this.db.prepare('UPDATE switch_logs SET bark_status = ?, bark_error = ?, updated_at = ? WHERE id = ?').run(barkStatus, barkError, now, logId);
+      try {
+        this.db.prepare('UPDATE switch_logs SET bark_status = ?, bark_error = ?, updated_at = ? WHERE id = ?').run(barkStatus, barkError, now, logId);
+      } catch (error) {
+        console.error('[scheduler] failed to persist failure notification status', error instanceof Error ? error.name : 'unknown');
+      }
     }
     return { targetId: target.id, status: 'failed', error: message };
+  }
+
+  private async sendAlert(
+    kind: 'success' | 'failure',
+    message: BarkMessage,
+    auditKind: 'switch_success' | 'switch_failure' | 'verification_failure',
+    logId: number | null,
+  ): Promise<{ status: string; error: string | null }> {
+    try {
+      const settings = this.bark.getSettings();
+      const level = kind === 'success' ? settings.successLevel : settings.failureLevel;
+      const delivery = await this.bark.send({ ...message, level }, { kind });
+      if (delivery.status === 'failed') {
+        this.audit.log({
+          actor: 'system',
+          action: 'bark.failed',
+          resourceType: 'switch_log',
+          resourceId: logId === null ? null : String(logId),
+          summary: `Bark 告警发送失败：${delivery.error ?? '未知错误'}`,
+          metadata: { kind: auditKind, switchLogId: logId },
+        });
+      }
+      return { status: delivery.status, error: delivery.error ?? null };
+    } catch {
+      this.audit.log({
+        actor: 'system',
+        action: 'bark.failed',
+        resourceType: 'switch_log',
+        resourceId: logId === null ? null : String(logId),
+        summary: 'Bark 告警发送失败：未知错误',
+        metadata: { kind: auditKind, switchLogId: logId },
+      });
+      return { status: 'failed', error: 'Bark 发送异常' };
+    }
+  }
+
+  private successBody(
+    target: TargetRow,
+    previousValue: string | null,
+    finalValue: string,
+    trigger: 'schedule' | 'manual',
+    now: number,
+  ): string {
+    const verifyInSeconds = Math.round(this.config.dnsVerifyDelayMs / 1000);
+    return [
+      `目标：${target.name}`,
+      `记录：${target.record_name}（${target.record_type}）`,
+      ...(previousValue ? [`原值：${previousValue}`] : []),
+      `新值：${finalValue}`,
+      `触发：${trigger === 'manual' ? '手动立即同步' : '自动调度'}`,
+      `预计验证：${verifyInSeconds}s 后验证`,
+      `时间：${new Date(now).toISOString()}`,
+    ].join('\n');
   }
 
   private failureBody(target: TargetRow, context: FailureContext, message: string, now: number): string {
@@ -417,19 +483,28 @@ export class SchedulerService {
       let barkStatus = 'not_required';
       let barkError: string | null = null;
       if (!passed) {
-        const delivery = await this.bark.send({
+        const delivery = await this.sendAlert('failure', {
           title: 'TempoDNS · DNS 切换后验证异常',
           body: this.verificationBody(row, result, failureDescription, now),
-        });
+        }, 'verification_failure', row.id);
         barkStatus = delivery.status;
-        barkError = delivery.error ?? null;
-        if (delivery.status === 'failed') {
-          this.audit.log({ actor: 'system', action: 'bark.failed', resourceType: 'switch_log', resourceId: String(row.id), summary: `Bark 告警发送失败：${delivery.error ?? '未知错误'}`, metadata: { kind: 'verification_failure', switchLogId: row.id } });
-        }
+        barkError = delivery.error;
+      } else if (row.bark_status === null) {
+        barkStatus = 'not_required';
+      } else {
+        // Preserve the delivery status recorded when the successful DNS change notification was sent.
+        barkStatus = row.bark_status;
+        barkError = row.bark_error;
       }
-      this.db.prepare(
-        `UPDATE switch_logs SET verify_status = ?, verified_at = ?, verify_detail = ?, bark_status = ?, bark_error = ?, updated_at = ? WHERE id = ?`,
-      ).run(passed ? 'passed' : 'failed', now, JSON.stringify(result), barkStatus, barkError, now, row.id);
+      if (passed && row.bark_status !== null) {
+        this.db.prepare(
+          `UPDATE switch_logs SET verify_status = ?, verified_at = ?, verify_detail = ?, updated_at = ? WHERE id = ?`,
+        ).run('passed', now, JSON.stringify(result), now, row.id);
+      } else {
+        this.db.prepare(
+          `UPDATE switch_logs SET verify_status = ?, verified_at = ?, verify_detail = ?, bark_status = ?, bark_error = ?, updated_at = ? WHERE id = ?`,
+        ).run(passed ? 'passed' : 'failed', now, JSON.stringify(result), barkStatus, barkError, now, row.id);
+      }
       this.audit.log({
         actor: 'scheduler',
         action: passed ? 'dns.verify_passed' : 'dns.verify_failed',

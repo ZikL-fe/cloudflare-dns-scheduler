@@ -128,6 +128,8 @@ CREATE TABLE IF NOT EXISTS bark_config (
   device_key_last4 TEXT NOT NULL,
   group_name TEXT NOT NULL DEFAULT 'TempoDNS',
   level TEXT NOT NULL DEFAULT 'active',
+  success_level TEXT NOT NULL DEFAULT 'active',
+  failure_level TEXT NOT NULL DEFAULT 'timeSensitive',
   updated_at INTEGER NOT NULL
 );
 
@@ -158,6 +160,19 @@ CREATE INDEX IF NOT EXISTS idx_switch_logs_target ON switch_logs(target_id, crea
 CREATE INDEX IF NOT EXISTS idx_switch_logs_verify ON switch_logs(verify_status, verify_due_at);
 `;
 
+function migrateBarkConfigLevels(db: Db): void {
+  const columns = db.prepare('PRAGMA table_info(bark_config)').all() as Array<{ name: string }>;
+  const names = new Set(columns.map((column) => column.name));
+  if (!names.has('success_level')) {
+    db.exec("ALTER TABLE bark_config ADD COLUMN success_level TEXT NOT NULL DEFAULT 'active'");
+  }
+  if (!names.has('failure_level')) {
+    db.exec("ALTER TABLE bark_config ADD COLUMN failure_level TEXT NOT NULL DEFAULT 'timeSensitive'");
+    // One-time carry-over for existing installs: preserve the legacy single level as the failure level.
+    db.exec("UPDATE bark_config SET failure_level = level WHERE id = 1");
+  }
+}
+
 export function openDatabase(dbPath: string, options: { memory?: boolean } = {}): Db {
   const memory = options.memory || dbPath === ':memory:';
   if (!memory) {
@@ -169,6 +184,7 @@ export function openDatabase(dbPath: string, options: { memory?: boolean } = {})
     db.pragma('foreign_keys = ON');
     db.pragma('busy_timeout = 5000');
     db.exec(SCHEMA);
+    migrateBarkConfigLevels(db);
     try {
       fs.chmodSync(dbPath, 0o600);
     } catch {
@@ -179,6 +195,7 @@ export function openDatabase(dbPath: string, options: { memory?: boolean } = {})
   const db = new Database(':memory:');
   db.pragma('foreign_keys = ON');
   db.exec(SCHEMA);
+  migrateBarkConfigLevels(db);
   return db;
 }
 

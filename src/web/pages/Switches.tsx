@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { api, errorMessage } from '../api';
 import { ErrorAlert, Spinner } from '../components/ui';
+import { Tabs, TabsList, TabsTrigger } from '../components/ui/tabs';
 import { formatCountdown, formatDateTime, relativeTime } from '../format';
 import type { DnsResolverCheck, Navigate, SwitchLogEntry, SwitchSummary } from '../types';
 
@@ -150,7 +151,7 @@ function SwitchCard({ entry, now }: { entry: SwitchLogEntry; now: number }) {
                 <BarkIcon size={14} aria-hidden="true" /> {bark.label}
               </span>
             ) : (
-              <span className="bark-state bark-muted"><Bell size={14} aria-hidden="true" /> 等待验证结果，暂未触发 Bark 告警</span>
+              <span className="bark-state bark-muted"><Bell size={14} aria-hidden="true" /> 暂无 Bark 通知记录</span>
             )}
             {entry.barkStatus === 'failed' && entry.barkError ? <span className="bark-error-detail">{entry.barkError}</span> : null}
             {entry.barkStatus === 'sent' && entry.barkError === null && !failedUpdate && entry.verifyStatus === 'failed' ? <span className="bark-ok-detail">已向配置的 Bark 设备推送异常告警</span> : null}
@@ -234,7 +235,7 @@ export function SwitchesPage({ csrf: _csrf, navigate }: { csrf: string; navigate
         <div>
           <p className="toolbar-kicker">SWITCH HISTORY & DNS VERIFICATION</p>
           <h2>DNS 切换日志</h2>
-          <p>每一次真实写入 Cloudflare 的切换都会记录切换前后的值；成功切换 60 秒后通过多个公网 DoH 解析器验证生效情况。切换失败或验证异常时按 Bark 配置自动推送告警。</p>
+          <p>每一次真实写入 Cloudflare 的切换都会记录切换前后的值；成功切换 60 秒后通过多个公网 DoH 解析器验证生效情况。DNS 实际变更成功、切换失败或验证异常时按 Bark 配置自动推送通知，成功与失败消息等级可分别设置。</p>
         </div>
         <div className="toolbar-actions">
           <button type="button" className="btn btn-secondary" onClick={() => navigate('/settings')}><BellRing size={16} aria-hidden="true" /> Bark 通知设置</button>
@@ -242,17 +243,19 @@ export function SwitchesPage({ csrf: _csrf, navigate }: { csrf: string; navigate
         </div>
       </div>
 
-      <div className="switch-stats" role="group" aria-label="按切换状态筛选">
-        {stats.map((item) => {
-          const Icon = item.icon;
-          return (
-            <button key={item.key} type="button" className={`switch-stat tone-${item.tone} ${filter === item.key ? 'active' : ''}`} aria-pressed={filter === item.key} onClick={() => setFilter(item.key)}>
-              <span className="switch-stat-icon"><Icon size={19} aria-hidden="true" /></span>
-              <span className="switch-stat-text"><em>{item.label}</em><strong>{item.value}</strong></span>
-            </button>
-          );
-        })}
-      </div>
+      <Tabs value={filter} onValueChange={(next) => setFilter(next as SwitchFilter)} className="switch-filter-tabs">
+        <TabsList className="switch-stats" aria-label="按切换状态筛选">
+          {stats.map((item) => {
+            const Icon = item.icon;
+            return (
+              <TabsTrigger key={item.key} value={item.key} className={`switch-stat tone-${item.tone} ${filter === item.key ? 'active' : ''}`}>
+                <span className="switch-stat-icon"><Icon size={19} aria-hidden="true" /></span>
+                <span className="switch-stat-text"><em>{item.label}</em><strong>{item.value}</strong></span>
+              </TabsTrigger>
+            );
+          })}
+        </TabsList>
+      </Tabs>
 
       {error ? <ErrorAlert>{error}</ErrorAlert> : null}
 

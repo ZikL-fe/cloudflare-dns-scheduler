@@ -1,8 +1,13 @@
 import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildApp, type AppServices } from '../src/server/app.js';
 import { loadConfig, type AppConfig } from '../src/server/config.js';
 import { totpAt } from '../src/server/crypto.js';
+import { openDatabase } from '../src/server/db.js';
 import { computeDesired } from '../src/shared/schedule.js';
 
 const ORIGIN = 'https://dns.example.test';
@@ -19,6 +24,7 @@ class FakeCloudflare {
   failNextPatch = false;
   barkCalls: Array<Record<string, any>> = [];
   barkFail = false;
+  barkHttpFail = false;
   dohOverride: { cloudflare: DohOverride; google: DohOverride } = { cloudflare: null, google: null };
   record: any = {
     id: RECORD_ID,
@@ -43,6 +49,7 @@ class FakeCloudflare {
     // Bark V2 push endpoint used by BarkNotifier.
     if (url.hostname === 'bark.test' && url.pathname === '/push' && method === 'POST') {
       this.barkCalls.push(body);
+      if (this.barkHttpFail) return json(500, { code: 500, message: 'mock bark http failure', timestamp: Math.floor(Date.now() / 1000) });
       if (this.barkFail) return json(200, { code: 500, message: 'mock bark failure', timestamp: Math.floor(Date.now() / 1000) });
       return json(200, { code: 200, message: 'success', timestamp: Math.floor(Date.now() / 1000) });
     }
@@ -274,7 +281,7 @@ describe('TempoDNS API integration', () => {
     return inject({
       method: 'PUT',
       url: '/api/notifications/bark',
-      payload: { enabled: true, serverUrl: 'https://bark.test', deviceKey: BARK_KEY, group: 'TempoDNS-Alerts', level: 'timeSensitive', ...overrides },
+      payload: { enabled: true, serverUrl: 'https://bark.test', deviceKey: BARK_KEY, group: 'TempoDNS-Alerts', successLevel: 'passive', failureLevel: 'critical', ...overrides },
       csrf,
     });
   }
@@ -494,7 +501,7 @@ describe('TempoDNS API integration', () => {
     const bad = await inject({ url: '/api/audit?limit=9999' });
     expect(bad.statusCode).toBe(400);
   });
-  it('configures Bark with an encrypted device key and sends the official V2 test push', async () => {
+  it('configures Bark with independent levels, preserves legacy level compatibility and sends the official V2 test push', async () => {
     let res = await configureBark({ deviceKey: '' });
     expect(res.statusCode).toBe(400);
     expect(res.json().code).toBe('invalid_bark_key');
@@ -503,20 +510,33 @@ describe('TempoDNS API integration', () => {
     expect(res.statusCode).toBe(400);
     expect(res.json().code).toBe('invalid_bark_url');
 
-    res = await configureBark();
+    // Legacy clients that only send `level` map it to failureLevel; successLevel defaults to active.
+    res = await inject({
+      method: 'PUT',
+      url: '/api/notifications/bark',
+      payload: { enabled: true, serverUrl: 'https://bark.test', deviceKey: BARK_KEY, group: 'TempoDNS-Alerts', level: 'critical' },
+      csrf,
+    });
     expect(res.statusCode).toBe(200);
-    expect(res.json().bark).toMatchObject({ configured: true, enabled: true, serverUrl: 'https://bark.test', deviceKeyLast4: '1234', group: 'TempoDNS-Alerts', level: 'timeSensitive' });
+    expect(res.json().bark).toMatchObject({ configured: true, enabled: true, serverUrl: 'https://bark.test', deviceKeyLast4: '1234', group: 'TempoDNS-Alerts', successLevel: 'active', failureLevel: 'critical', level: 'critical' });
     expect(JSON.stringify(res.json())).not.toContain(BARK_KEY);
 
     const row = services.db.prepare('SELECT * FROM bark_config WHERE id = 1').get() as any;
     expect(row.device_key_ct).not.toContain(BARK_KEY);
     expect(row.device_key_ct.length).toBeGreaterThan(20);
+    expect(row).toMatchObject({ level: 'critical', success_level: 'active', failure_level: 'critical' });
     expect(services.audit.list({ limit: 50 }).entries.map((e) => e.action)).toContain('bark.updated');
+    expect(JSON.stringify(services.audit.list({ limit: 50 }).entries)).not.toContain(BARK_KEY);
+
+    // Updating levels without re-entering the key keeps the encrypted device key.
+    res = await configureBark({ deviceKey: '' });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().bark).toMatchObject({ configured: true, enabled: true, deviceKeyLast4: '1234', successLevel: 'passive', failureLevel: 'critical', level: 'critical' });
 
     res = await inject({ url: '/api/notifications/bark' });
     expect(res.statusCode).toBe(200);
     expect(JSON.stringify(res.json())).not.toContain(BARK_KEY);
-    expect(res.json().bark.configured).toBe(true);
+    expect(res.json().bark).toMatchObject({ configured: true, successLevel: 'passive', failureLevel: 'critical', level: 'critical' });
 
     res = await inject({ method: 'POST', url: '/api/notifications/bark/test', payload: {}, csrf });
     expect(res.statusCode).toBe(200);
@@ -526,10 +546,16 @@ describe('TempoDNS API integration', () => {
       device_key: BARK_KEY,
       title: 'TempoDNS · 测试通知',
       group: 'TempoDNS-Alerts',
-      level: 'timeSensitive',
+      level: 'passive',
       url: `${ORIGIN}/switches`,
     });
     expect(cf.barkCalls[0].body).toContain('测试成功');
+
+    // Test pushes can explicitly exercise the failure level while keeping body-less calls compatible.
+    res = await inject({ method: 'POST', url: '/api/notifications/bark/test', payload: { kind: 'failure' }, csrf });
+    expect(res.statusCode).toBe(200);
+    expect(cf.barkCalls).toHaveLength(2);
+    expect(cf.barkCalls[1]).toMatchObject({ title: 'TempoDNS · 测试通知', level: 'critical' });
 
     // Updating the server address without re-entering the key keeps the encrypted key.
     res = await configureBark({ deviceKey: '', serverUrl: 'https://bark.test/' });
@@ -546,12 +572,20 @@ describe('TempoDNS API integration', () => {
     cf.barkFail = false;
   });
 
-  it('writes a switch log for every real DNS update and verifies public DNS exactly 60 seconds later', async () => {
+  it('writes a switch log and sends a success Bark notification for every real DNS update, then verifies public DNS exactly 60 seconds later without duplicate pushes', async () => {
     await configureBark();
     await createIntegrationAndTarget();
     const t0 = Date.parse('2026-12-18T08:00:00Z'); // 16:00 Shanghai -> switch to fallback .20
     const result = await services.scheduler.syncTarget(targetId, { force: true, actor: 'tester', now: t0 });
     expect(result).toMatchObject({ status: 'updated', value: '198.51.100.20' });
+    expect(cf.barkCalls).toHaveLength(1);
+    expect(cf.barkCalls[0]).toMatchObject({ title: 'TempoDNS · DNS 切换成功', group: 'TempoDNS-Alerts', level: 'passive', url: `${ORIGIN}/switches` });
+    expect(cf.barkCalls[0].body).toContain('目标：官网解析');
+    expect(cf.barkCalls[0].body).toContain('记录：app.example.com（A）');
+    expect(cf.barkCalls[0].body).toContain('原值：203.0.113.10');
+    expect(cf.barkCalls[0].body).toContain('新值：198.51.100.20');
+    expect(cf.barkCalls[0].body).toContain('触发：手动立即同步');
+    expect(cf.barkCalls[0].body).toContain('60s 后验证');
 
     let res = await inject({ url: '/api/switches' });
     expect(res.statusCode).toBe(200);
@@ -560,21 +594,21 @@ describe('TempoDNS API integration', () => {
     expect(res.json().entries[0]).toMatchObject({
       targetId, targetName: '官网解析', recordName: 'app.example.com', recordType: 'A', trigger: 'manual',
       previousValue: '203.0.113.10', desiredValue: '198.51.100.20', finalValue: '198.51.100.20',
-      updateStatus: 'success', createdAt: t0, verifyStatus: 'pending', verifyDueAt: t0 + 60_000, verifiedAt: null, verifyDetail: null, barkStatus: null,
+      updateStatus: 'success', createdAt: t0, verifyStatus: 'pending', verifyDueAt: t0 + 60_000, verifiedAt: null, verifyDetail: null, barkStatus: 'sent', barkError: null,
     });
 
     // One minute is not reached: verification must not run yet.
     expect(await services.scheduler.processDueVerifications(t0 + 59_999)).toEqual([]);
     res = await inject({ url: '/api/switches' });
     expect(res.json().entries[0].verifyStatus).toBe('pending');
-    expect(cf.barkCalls).toHaveLength(0);
+    expect(cf.barkCalls).toHaveLength(1);
 
     const outcomes = await services.scheduler.processDueVerifications(t0 + 60_000);
     expect(outcomes).toHaveLength(1);
-    expect(outcomes[0]).toMatchObject({ passed: true, verifyStatus: 'passed', barkStatus: 'not_required' });
+    expect(outcomes[0]).toMatchObject({ passed: true, verifyStatus: 'passed', barkStatus: 'sent' });
     res = await inject({ url: '/api/switches' });
     const entry = res.json().entries[0];
-    expect(entry).toMatchObject({ verifyStatus: 'passed', verifiedAt: t0 + 60_000, barkStatus: 'not_required' });
+    expect(entry).toMatchObject({ verifyStatus: 'passed', verifiedAt: t0 + 60_000, barkStatus: 'sent', barkError: null });
     expect(entry.verifyDetail.passed).toBe(true);
     expect(entry.verifyDetail.expected).toBe('198.51.100.20');
     expect(entry.verifyDetail.resolvers).toHaveLength(2);
@@ -584,7 +618,7 @@ describe('TempoDNS API integration', () => {
       expect(resolver.error).toBeNull();
     }
     expect(res.json().summary).toMatchObject({ verifyPassed: 1, verifyPending: 0, verifyFailed: 0 });
-    expect(cf.barkCalls).toHaveLength(0); // successful verification sends no alert
+    expect(cf.barkCalls).toHaveLength(1); // successful verification sends no duplicate alert and preserves the success delivery status
     expect(services.audit.list({ limit: 50, actionPrefix: 'dns.verify_passed' }).entries).toHaveLength(1);
 
     // Two more real PATCHes before the second timer is due: each earlier pending check is superseded.
@@ -594,11 +628,14 @@ describe('TempoDNS API integration', () => {
     cf.record.content = '192.0.2.88';
     const newer = await services.scheduler.syncTarget(targetId, { force: true, actor: 'tester', now: t0 + 20_000 });
     expect(newer.status).toBe('updated');
-    const rows = services.db.prepare('SELECT id, verify_status FROM switch_logs ORDER BY id ASC').all() as Array<{ id: number; verify_status: string }>;
+    expect(cf.barkCalls).toHaveLength(3);
+    const rows = services.db.prepare('SELECT id, verify_status, bark_status FROM switch_logs ORDER BY id ASC').all() as Array<{ id: number; verify_status: string; bark_status: string | null }>;
     expect(rows.map((r) => r.verify_status)).toEqual(['passed', 'superseded', 'pending']);
+    expect(rows.every((r) => r.bark_status === 'sent')).toBe(true);
     const dueOutcomes = await services.scheduler.processDueVerifications(t0 + 80_000);
     expect(dueOutcomes).toHaveLength(1);
-    expect(dueOutcomes[0]).toMatchObject({ logId: rows[2].id, passed: true });
+    expect(dueOutcomes[0]).toMatchObject({ logId: rows[2].id, passed: true, barkStatus: 'sent' });
+    expect(cf.barkCalls).toHaveLength(3);
   });
 
   it('alerts via Bark when post-switch DNS is wrong, requires all resolvers to pass, and reports delivery failures', async () => {
@@ -607,6 +644,8 @@ describe('TempoDNS API integration', () => {
     const t0 = Date.parse('2026-12-18T08:00:00Z');
     let result = await services.scheduler.syncTarget(targetId, { force: true, actor: 'tester', now: t0 });
     expect(result.status).toBe('updated');
+    expect(cf.barkCalls).toHaveLength(1);
+    expect(cf.barkCalls[0]).toMatchObject({ title: 'TempoDNS · DNS 切换成功', level: 'passive' });
 
     cf.dohOverride = { cloudflare: ['203.0.113.10'], google: ['203.0.113.10'] };
     let outcomes = await services.scheduler.processDueVerifications(t0 + 60_000);
@@ -619,11 +658,11 @@ describe('TempoDNS API integration', () => {
       expect(resolver.passed).toBe(false);
       expect(resolver.observed).toEqual(['203.0.113.10']);
     }
-    expect(cf.barkCalls).toHaveLength(1);
-    expect(cf.barkCalls[0]).toMatchObject({ device_key: BARK_KEY, title: 'TempoDNS · DNS 切换后验证异常', group: 'TempoDNS-Alerts', level: 'timeSensitive', url: `${ORIGIN}/switches` });
-    expect(cf.barkCalls[0].body).toContain('app.example.com（A）');
-    expect(cf.barkCalls[0].body).toContain('期望值：198.51.100.20');
-    expect(cf.barkCalls[0].body).toContain('203.0.113.10');
+    expect(cf.barkCalls).toHaveLength(2);
+    expect(cf.barkCalls[1]).toMatchObject({ device_key: BARK_KEY, title: 'TempoDNS · DNS 切换后验证异常', group: 'TempoDNS-Alerts', level: 'critical', url: `${ORIGIN}/switches` });
+    expect(cf.barkCalls[1].body).toContain('app.example.com（A）');
+    expect(cf.barkCalls[1].body).toContain('期望值：198.51.100.20');
+    expect(cf.barkCalls[1].body).toContain('203.0.113.10');
     expect(services.audit.list({ limit: 50, actionPrefix: 'dns.verify_failed' }).entries).toHaveLength(1);
 
     // Next morning one resolver is correct and the other still returns stale data: overall must fail and alert.
@@ -631,12 +670,15 @@ describe('TempoDNS API integration', () => {
     const t1 = Date.parse('2026-12-19T00:00:00Z'); // 08:00 Shanghai -> .10
     result = await services.scheduler.syncTarget(targetId, { force: true, actor: 'tester', now: t1 });
     expect(result).toMatchObject({ status: 'updated', value: '203.0.113.10' });
+    expect(cf.barkCalls).toHaveLength(3);
+    expect(cf.barkCalls[2]).toMatchObject({ title: 'TempoDNS · DNS 切换成功', level: 'passive' });
     outcomes = await services.scheduler.processDueVerifications(t1 + 60_000);
     expect(outcomes[0]).toMatchObject({ passed: false, barkStatus: 'sent' });
+    expect(cf.barkCalls).toHaveLength(4);
+    expect(cf.barkCalls[3]).toMatchObject({ title: 'TempoDNS · DNS 切换后验证异常', level: 'critical' });
     res = await inject({ url: '/api/switches?filter=verify_failed' });
     expect(res.json().total).toBe(2);
     expect(res.json().entries[0].verifyDetail.resolvers.map((r: any) => r.passed)).toEqual(expect.arrayContaining([true, false]));
-    expect(cf.barkCalls).toHaveLength(2);
 
     // A PATCH failure writes a failed switch log and alerts once per failure streak; retry is logged without duplicate push.
     cf.dohOverride = { cloudflare: null, google: null };
@@ -644,18 +686,18 @@ describe('TempoDNS API integration', () => {
     cf.failNextPatch = true;
     result = await services.scheduler.syncTarget(targetId, { force: true, actor: 'tester', now: t2 });
     expect(result.status).toBe('failed');
-    expect(cf.barkCalls).toHaveLength(3);
-    expect(cf.barkCalls[2]).toMatchObject({ device_key: BARK_KEY, title: 'TempoDNS · DNS 切换失败', group: 'TempoDNS-Alerts', level: 'timeSensitive', url: `${ORIGIN}/switches` });
-    expect(cf.barkCalls[2].body).toContain('目标：官网解析');
-    expect(cf.barkCalls[2].body).toContain('记录：app.example.com（A）');
-    expect(cf.barkCalls[2].body).toContain('期望值：198.51.100.20');
-    expect(cf.barkCalls[2].body).toContain('当前值：203.0.113.10');
-    expect(cf.barkCalls[2].body).toContain('触发：手动立即同步');
+    expect(cf.barkCalls).toHaveLength(5);
+    expect(cf.barkCalls[4]).toMatchObject({ device_key: BARK_KEY, title: 'TempoDNS · DNS 切换失败', group: 'TempoDNS-Alerts', level: 'critical', url: `${ORIGIN}/switches` });
+    expect(cf.barkCalls[4].body).toContain('目标：官网解析');
+    expect(cf.barkCalls[4].body).toContain('记录：app.example.com（A）');
+    expect(cf.barkCalls[4].body).toContain('期望值：198.51.100.20');
+    expect(cf.barkCalls[4].body).toContain('当前值：203.0.113.10');
+    expect(cf.barkCalls[4].body).toContain('触发：手动立即同步');
 
     cf.failNextPatch = true;
     result = await services.scheduler.syncTarget(targetId, { force: false, now: t2 + 20_000 });
     expect(result.status).toBe('failed');
-    expect(cf.barkCalls).toHaveLength(3); // retry in same streak is suppressed
+    expect(cf.barkCalls).toHaveLength(5); // retry in same streak is suppressed
     res = await inject({ url: '/api/switches?filter=failed' });
     expect(res.json().total).toBe(2);
     expect(res.json().entries[0]).toMatchObject({ updateStatus: 'failed', verifyStatus: 'skipped', barkStatus: 'suppressed' });
@@ -676,12 +718,140 @@ describe('TempoDNS API integration', () => {
     const result = await services.scheduler.syncTarget(targetId, { force: true, actor: 'tester', now: t0 });
     expect(result.status).toBe('failed');
     expect(cf.barkCalls).toHaveLength(1);
+    expect(cf.barkCalls[0]).toMatchObject({ title: 'TempoDNS · DNS 切换失败', level: 'critical' });
     const res = await inject({ url: '/api/switches?filter=failed' });
     expect(res.json().entries[0]).toMatchObject({ updateStatus: 'failed', barkStatus: 'failed' });
     expect(res.json().entries[0].barkError).toContain('Bark 返回错误：mock bark failure');
     const audits = services.audit.list({ limit: 100 });
     expect(audits.entries.some((e) => e.action === 'bark.failed')).toBe(true);
     expect(JSON.stringify(audits)).not.toContain(BARK_KEY);
+  });
+
+  it('uses independently configured success and failure levels for DNS success, PATCH failure and verification failure alerts', async () => {
+    await configureBark({ successLevel: 'passive', failureLevel: 'critical' });
+    await createIntegrationAndTarget();
+    const t0 = Date.parse('2026-12-18T08:00:00Z');
+
+    let result = await services.scheduler.syncTarget(targetId, { force: true, actor: 'tester', now: t0 });
+    expect(result.status).toBe('updated');
+    expect(cf.barkCalls).toHaveLength(1);
+    expect(cf.barkCalls[0]).toMatchObject({ title: 'TempoDNS · DNS 切换成功', level: 'passive' });
+
+    let res = await configureBark({ deviceKey: '', successLevel: 'active', failureLevel: 'timeSensitive' });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().bark).toMatchObject({ successLevel: 'active', failureLevel: 'timeSensitive', level: 'timeSensitive', deviceKeyLast4: '1234' });
+    expect(JSON.stringify(res.json())).not.toContain(BARK_KEY);
+
+    cf.record.content = '192.0.2.55';
+    result = await services.scheduler.syncTarget(targetId, { force: true, actor: 'tester', now: t0 + 10_000 });
+    expect(result.status).toBe('updated');
+    expect(cf.barkCalls).toHaveLength(2);
+    expect(cf.barkCalls[1]).toMatchObject({ title: 'TempoDNS · DNS 切换成功', level: 'active' });
+
+    cf.record.content = '192.0.2.66';
+    cf.failNextPatch = true;
+    result = await services.scheduler.syncTarget(targetId, { force: true, actor: 'tester', now: t0 + 20_000 });
+    expect(result.status).toBe('failed');
+    expect(cf.barkCalls).toHaveLength(3);
+    expect(cf.barkCalls[2]).toMatchObject({ title: 'TempoDNS · DNS 切换失败', level: 'timeSensitive' });
+
+    cf.record.content = '192.0.2.77';
+    result = await services.scheduler.syncTarget(targetId, { force: true, actor: 'tester', now: t0 + 30_000 });
+    expect(result.status).toBe('updated');
+    expect(cf.barkCalls).toHaveLength(4);
+    expect(cf.barkCalls[3]).toMatchObject({ title: 'TempoDNS · DNS 切换成功', level: 'active' });
+
+    cf.dohOverride = { cloudflare: ['192.0.2.77'], google: ['192.0.2.77'] };
+    const outcomes = await services.scheduler.processDueVerifications(t0 + 90_000);
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]).toMatchObject({ passed: false, verifyStatus: 'failed', barkStatus: 'sent' });
+    expect(cf.barkCalls).toHaveLength(5);
+    expect(cf.barkCalls[4]).toMatchObject({ title: 'TempoDNS · DNS 切换后验证异常', level: 'timeSensitive' });
+  });
+
+  it('keeps DNS updates successful when Bark returns HTTP 500 and records the failed success alert', async () => {
+    await configureBark();
+    await createIntegrationAndTarget();
+    cf.barkHttpFail = true;
+    const t0 = Date.parse('2026-12-18T08:00:00Z');
+    const result = await services.scheduler.syncTarget(targetId, { force: true, actor: 'tester', now: t0 });
+    expect(result).toMatchObject({ targetId, status: 'updated', value: '198.51.100.20' });
+    expect(cf.record.content).toBe('198.51.100.20');
+    expect(cf.barkCalls).toHaveLength(1);
+    expect(cf.barkCalls[0]).toMatchObject({ title: 'TempoDNS · DNS 切换成功', level: 'passive' });
+    const targetRow = services.db.prepare('SELECT last_value, last_error, failure_count FROM targets WHERE id = ?').get(targetId) as any;
+    expect(targetRow).toMatchObject({ last_value: '198.51.100.20', last_error: null, failure_count: 0 });
+
+    const res = await inject({ url: '/api/switches' });
+    expect(res.statusCode).toBe(200);
+    const entry = res.json().entries[0];
+    expect(entry).toMatchObject({ updateStatus: 'success', barkStatus: 'failed' });
+    expect(entry.barkError).toContain('Bark 返回错误');
+    expect(entry.barkError).toContain('mock bark http failure');
+    const audits = services.audit.list({ limit: 100 });
+    expect(audits.entries.some((e) => e.action === 'bark.failed' && e.metadata?.kind === 'switch_success' && e.metadata?.switchLogId === entry.id)).toBe(true);
+    expect(JSON.stringify(audits.entries)).not.toContain(BARK_KEY);
+    cf.barkHttpFail = false;
+  });
+
+  it('migrates legacy bark_config rows idempotently without losing encrypted credentials', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tempodns-bark-migration-'));
+    const dbPath = path.join(tmpDir, 'legacy.sqlite');
+    try {
+      const legacy = new Database(dbPath);
+      legacy.exec(`
+        CREATE TABLE bark_config (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          enabled INTEGER NOT NULL DEFAULT 0,
+          server_url TEXT NOT NULL,
+          device_key_ct TEXT NOT NULL,
+          device_key_iv TEXT NOT NULL,
+          device_key_tag TEXT NOT NULL,
+          device_key_last4 TEXT NOT NULL,
+          group_name TEXT NOT NULL DEFAULT 'TempoDNS',
+          level TEXT NOT NULL DEFAULT 'active',
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      legacy.prepare(
+        `INSERT INTO bark_config (id, enabled, server_url, device_key_ct, device_key_iv, device_key_tag, device_key_last4, group_name, level, updated_at)
+         VALUES (1, 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run('https://bark.example.test', 'ciphertext-ct', 'ciphertext-iv', 'ciphertext-tag', '1234', 'TempoDNS-Old', 'critical', 1797000000000);
+      legacy.close();
+
+      const migrated = openDatabase(dbPath);
+      const columns = migrated.prepare('PRAGMA table_info(bark_config)').all() as Array<{ name: string }>;
+      const names = columns.map((column) => column.name);
+      expect(names).toContain('success_level');
+      expect(names).toContain('failure_level');
+      expect(names).toContain('level');
+      const row = migrated.prepare('SELECT * FROM bark_config WHERE id = 1').get() as any;
+      expect(row).toMatchObject({
+        enabled: 1,
+        server_url: 'https://bark.example.test',
+        device_key_ct: 'ciphertext-ct',
+        device_key_iv: 'ciphertext-iv',
+        device_key_tag: 'ciphertext-tag',
+        device_key_last4: '1234',
+        group_name: 'TempoDNS-Old',
+        level: 'critical',
+        success_level: 'active',
+        failure_level: 'critical',
+        updated_at: 1797000000000,
+      });
+      migrated.close();
+
+      // Re-opening must be idempotent and must not reset a later failure-level change back to the legacy level.
+      const changed = openDatabase(dbPath);
+      changed.prepare("UPDATE bark_config SET failure_level = 'passive' WHERE id = 1").run();
+      changed.close();
+      const reopened = openDatabase(dbPath);
+      const rowAgain = reopened.prepare('SELECT failure_level, success_level, level FROM bark_config WHERE id = 1').get() as any;
+      expect(rowAgain).toMatchObject({ failure_level: 'passive', success_level: 'active', level: 'critical' });
+      reopened.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
 });

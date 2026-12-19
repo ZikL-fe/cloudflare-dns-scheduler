@@ -22,7 +22,7 @@ RUN npm run build \
 
 # ---------- Hardened runtime ----------
 FROM node:${NODE_VERSION} AS runtime
-ARG VERSION=1.1.0
+ARG VERSION=1.2.0
 ARG VCS_REF=unknown
 ARG BUILD_DATE=unknown
 LABEL org.opencontainers.image.title="TempoDNS" \

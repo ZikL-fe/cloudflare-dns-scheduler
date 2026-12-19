@@ -13,7 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, errorMessage } from '../api';
-import { ErrorAlert, PasswordInput, RecoveryCodes, Spinner, Toggle, useToast } from '../components/ui';
+import { ErrorAlert, PasswordInput, RecoveryCodes, SelectField, Spinner, Toggle, useToast } from '../components/ui';
 import type { BarkLevel, BarkSettings } from '../types';
 
 const SECURITY_BASELINE = [
@@ -56,7 +56,8 @@ function BarkSettingsCard({ csrf }: { csrf: string }) {
   const [serverUrl, setServerUrl] = useState('https://api.day.app');
   const [deviceKey, setDeviceKey] = useState('');
   const [group, setGroup] = useState('TempoDNS');
-  const [level, setLevel] = useState<BarkLevel>('active');
+  const [successLevel, setSuccessLevel] = useState<BarkLevel>('active');
+  const [failureLevel, setFailureLevel] = useState<BarkLevel>('timeSensitive');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -68,7 +69,8 @@ function BarkSettingsCard({ csrf }: { csrf: string }) {
     setEnabled(bark.enabled);
     setServerUrl(bark.serverUrl);
     setGroup(bark.group);
-    setLevel(bark.level);
+    setSuccessLevel(bark.successLevel ?? 'active');
+    setFailureLevel(bark.failureLevel ?? bark.level ?? 'timeSensitive');
     setDeviceKey('');
   };
 
@@ -88,7 +90,7 @@ function BarkSettingsCard({ csrf }: { csrf: string }) {
     setSaving(true);
     try {
       const data = await api<{ bark: BarkSettings }>('PUT', '/api/notifications/bark', {
-        body: { enabled, serverUrl: serverUrl.trim(), deviceKey: deviceKey.trim(), group: group.trim() || 'TempoDNS', level },
+        body: { enabled, serverUrl: serverUrl.trim(), deviceKey: deviceKey.trim(), group: group.trim() || 'TempoDNS', successLevel, failureLevel, level: failureLevel },
         csrf,
       });
       applySettings(data.bark);
@@ -121,7 +123,7 @@ function BarkSettingsCard({ csrf }: { csrf: string }) {
     <section className="panel settings-card bark-card">
       <header className="settings-head">
         <div className="settings-icon amber"><BellRing size={20} aria-hidden="true" /></div>
-        <div><h3>Bark 手机通知</h3><p>DNS 切换失败，或切换 1 分钟后公网 DNS 验证异常时，通过 Bark 推送告警到你的设备。</p></div>
+        <div><h3>Bark 手机通知</h3><p>DNS 记录实际变更成功、切换失败，或切换 1 分钟后公网 DNS 验证异常时，通过 Bark 推送通知；变更成功与变更失败的消息等级可分别设置。</p></div>
       </header>
       {loading ? (
         <div className="bark-loading"><Spinner size={18} /> 正在读取 Bark 配置…</div>
@@ -132,7 +134,7 @@ function BarkSettingsCard({ csrf }: { csrf: string }) {
             <Toggle checked={enabled} onChange={setEnabled} label="启用 Bark 告警通知" disabled={saving} />
             <div className="bark-enable-text">
               <strong>{enabled ? '已启用 Bark 告警' : 'Bark 告警当前关闭'}</strong>
-              <span>关闭后仍可保存配置并发送测试通知，但不会自动推送故障告警。</span>
+              <span>关闭后仍可保存配置并发送测试通知，但不会自动推送任何变更通知。</span>
             </div>
             <span className={`status-badge ${settings?.configured ? (enabled ? 'badge-success' : 'badge-neutral') : 'badge-warn'}`}><i aria-hidden="true" />{settings?.configured ? `已配置 ••••${settings.deviceKeyLast4}` : '尚未配置'}</span>
           </div>
@@ -146,21 +148,37 @@ function BarkSettingsCard({ csrf }: { csrf: string }) {
             <PasswordInput id="bark-device-key" value={deviceKey} onChange={setDeviceKey} placeholder={settings?.configured ? `已保存 ••••${settings.deviceKeyLast4}，留空保持不变` : '粘贴 Bark App 首页复制的 Device Key'} autoComplete="new-password" disabled={saving} />
             <span className="field-help">在 Bark iOS App 首页可复制推送地址，其中 <code>https://api.day.app/</code> 后面的那段就是 Device Key。密钥使用 AES-256-GCM 加密存储，页面只显示末 4 位。</span>
           </div>
+          <div className="field">
+            <label htmlFor="bark-group">通知分组</label>
+            <input id="bark-group" type="text" value={group} onChange={(e) => setGroup(e.target.value)} placeholder="TempoDNS" maxLength={60} disabled={saving} />
+          </div>
           <div className="form-grid">
             <div className="field">
-              <label htmlFor="bark-group">通知分组</label>
-              <input id="bark-group" type="text" value={group} onChange={(e) => setGroup(e.target.value)} placeholder="TempoDNS" maxLength={60} disabled={saving} />
+              <label htmlFor="bark-success-level">变更成功消息等级</label>
+              <SelectField
+                id="bark-success-level"
+                value={successLevel}
+                onChange={(next) => setSuccessLevel(next as BarkLevel)}
+                disabled={saving}
+                placeholder="选择变更成功消息等级"
+                options={BARK_LEVEL_OPTIONS}
+              />
             </div>
             <div className="field">
-              <label htmlFor="bark-level">中断级别</label>
-              <select id="bark-level" value={level} onChange={(e) => setLevel(e.target.value as BarkLevel)} disabled={saving}>
-                {BARK_LEVEL_OPTIONS.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
-              </select>
+              <label htmlFor="bark-failure-level">变更失败消息等级</label>
+              <SelectField
+                id="bark-failure-level"
+                value={failureLevel}
+                onChange={(next) => setFailureLevel(next as BarkLevel)}
+                disabled={saving}
+                placeholder="选择变更失败消息等级"
+                options={BARK_LEVEL_OPTIONS}
+              />
             </div>
           </div>
           <div className="bark-api-note">
             <code>POST {serverUrl.replace(/\/+$/, '') || 'https://api.day.app'}/push</code>
-            <span>采用 Bark 官方 V2 JSON 接口，使用 <code>device_key</code>、<code>title</code>、<code>body</code>、<code>group</code>、<code>level</code>、<code>url</code> 字段；点击通知直接打开切换日志。</span>
+            <span>采用 Bark 官方 V2 JSON 接口，使用 <code>device_key</code>、<code>title</code>、<code>body</code>、<code>group</code>、<code>level</code>、<code>url</code> 字段；变更成功与变更失败分别使用各自的消息等级，点击通知直接打开切换日志。</span>
           </div>
           <div className="settings-actions bark-actions">
             <button type="submit" className="btn btn-primary" disabled={saving}><BellRing size={16} aria-hidden="true" /> {saving ? '正在保存…' : '保存 Bark 配置'}</button>

@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { BrandMark, CopyButton, ErrorAlert, PasswordInput, RecoveryCodes, Spinner } from '../components/ui';
+import { Checkbox } from '../components/ui/checkbox';
 import { api, ApiError, errorMessage } from '../api';
 import type { EnrollmentBundle } from '../types';
 
@@ -460,10 +461,10 @@ export function SetupWizard({
             <h2>保存你的恢复码</h2>
             <p className="auth-lead">如果丢失认证器，每个恢复码可代替动态验证码登录一次。<strong>它们只显示这一次</strong>，请离线保存于安全位置。</p>
             <RecoveryCodes codes={recoveryCodes} />
-            <label className="checkbox-row">
-              <input type="checkbox" checked={saved} onChange={(e) => setSaved(e.target.checked)} />
-              <span>我已将恢复码保存在安全的位置，并理解丢失认证器和恢复码将导致无法登录。</span>
-            </label>
+            <div className="checkbox-row">
+              <Checkbox id="saved-recovery-codes" checked={saved} onCheckedChange={(checked) => setSaved(checked === true)} />
+              <label htmlFor="saved-recovery-codes">我已将恢复码保存在安全的位置，并理解丢失认证器和恢复码将导致无法登录。</label>
+            </div>
             <button type="button" className="btn btn-primary btn-block btn-lg" disabled={!saved || loading} onClick={() => void finish()}>
               {loading ? <Spinner size={18} /> : <ArrowRight size={18} aria-hidden="true" />}
               {loading ? '正在进入…' : '完成初始化，进入控制台'}

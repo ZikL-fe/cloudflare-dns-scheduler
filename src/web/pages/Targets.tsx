@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { api, errorMessage } from '../api';
 import { colorsFor, Timeline } from '../components/Timeline';
-import { ConfirmDialog, ErrorAlert, Modal, Spinner, Toggle } from '../components/ui';
+import { ConfirmDialog, ErrorAlert, Modal, SelectField, Spinner, Toggle } from '../components/ui';
 import { formatCountdown, formatDateTime, formatWeekdays, relativeTime, shortId } from '../format';
 import type { Integration, Navigate, StatusResponse, TargetStatus } from '../types';
 import { parseTimeString } from '../../shared/schedule';
@@ -257,10 +257,14 @@ function TargetFormModal({
             </div>
             <div className="field">
               <label htmlFor="target-integration">Cloudflare 凭据</label>
-              <select id="target-integration" value={integrationId} onChange={(e) => { setIntegrationId(e.target.value); setZones([]); setZoneId(''); setRecordId(''); }} disabled={saving || integrations.length === 0}>
-                {integrations.length === 0 ? <option value="">暂无可用凭据</option> : null}
-                {integrations.map((integration) => <option key={integration.id} value={integration.id}>{integration.name} ·····{integration.tokenLast4}</option>)}
-              </select>
+              <SelectField
+                id="target-integration"
+                value={integrationId}
+                onChange={(next) => { setIntegrationId(next); setZones([]); setZoneId(''); setRecordId(''); }}
+                disabled={saving || integrations.length === 0}
+                placeholder={integrations.length === 0 ? '暂无可用凭据' : '选择 Cloudflare 凭据'}
+                options={integrations.map((integration) => ({ value: integration.id, label: `${integration.name} ·····${integration.tokenLast4}` }))}
+              />
             </div>
             <div className="field">
               <div className="label-row">
@@ -272,11 +276,17 @@ function TargetFormModal({
               {manualMode || zonesState === 'error' ? (
                 <input id="target-zone" className="mono-input" type="text" value={zoneId} onChange={(e) => { setZoneId(e.target.value.trim()); setRecordId(''); }} placeholder="32 位 Zone ID" disabled={saving} spellCheck={false} />
               ) : (
-                <select id="target-zone" value={zoneSelectValue} onChange={(e) => onZoneSelect(e.target.value)} disabled={saving || zonesState === 'loading' || zonesState !== 'ok'}>
-                  <option value="">{zonesState === 'loading' ? '正在读取 Zone…' : '选择 Zone'}</option>
-                  {zoneId && !zones.some((z) => z.id === zoneId) ? <option value={zoneId}>{target?.zoneName || shortId(zoneId)}（当前）</option> : null}
-                  {zones.map((zone) => <option key={zone.id} value={zone.id}>{zone.name} · {shortId(zone.id)}</option>)}
-                </select>
+                <SelectField
+                  id="target-zone"
+                  value={zoneSelectValue}
+                  onChange={onZoneSelect}
+                  disabled={saving || zonesState === 'loading' || zonesState !== 'ok'}
+                  placeholder={zonesState === 'loading' ? '正在读取 Zone…' : '选择 Zone'}
+                  options={[
+                    ...(zoneId && !zones.some((z) => z.id === zoneId) ? [{ value: zoneId, label: `${target?.zoneName || shortId(zoneId)}（当前）` }] : []),
+                    ...zones.map((zone) => ({ value: zone.id, label: `${zone.name} · ${shortId(zone.id)}` })),
+                  ]}
+                />
               )}
               {zonesState === 'error' ? <span className="field-help error-text">无法读取 Zone 列表，已切换为手动输入。请确认 Token 具有 Zone:Read 权限。</span> : null}
             </div>
@@ -285,11 +295,17 @@ function TargetFormModal({
               {manualMode || zonesState === 'error' || recordsState === 'error' ? (
                 <input id="target-record" className="mono-input" type="text" value={recordId} onChange={(e) => setRecordId(e.target.value.trim())} placeholder="32 位 DNS Record ID" disabled={saving} spellCheck={false} />
               ) : (
-                <select id="target-record" value={recordId} onChange={(e) => onRecordSelect(e.target.value)} disabled={saving || !zoneId || recordsState === 'loading'}>
-                  <option value="">{!zoneId ? '请先选择 Zone' : recordsState === 'loading' ? '正在读取解析记录…' : records.length === 0 && recordsState === 'ok' ? '该 Zone 没有可调度记录' : '选择 A / AAAA / CNAME 记录'}</option>
-                  {target && recordId && !records.some((r) => r.id === recordId) ? <option value={recordId}>{target.recordName} · {target.recordType}（当前）</option> : null}
-                  {records.map((record) => <option key={record.id} value={record.id}>{record.name} · {record.type} · {record.content}</option>)}
-                </select>
+                <SelectField
+                  id="target-record"
+                  value={recordId}
+                  onChange={onRecordSelect}
+                  disabled={saving || !zoneId || recordsState === 'loading'}
+                  placeholder={!zoneId ? '请先选择 Zone' : recordsState === 'loading' ? '正在读取解析记录…' : records.length === 0 && recordsState === 'ok' ? '该 Zone 没有可调度记录' : '选择 A / AAAA / CNAME 记录'}
+                  options={[
+                    ...(target && recordId && !records.some((r) => r.id === recordId) ? [{ value: recordId, label: `${target.recordName} · ${target.recordType}（当前）` }] : []),
+                    ...records.map((record) => ({ value: record.id, label: `${record.name} · ${record.type} · ${record.content}` })),
+                  ]}
+                />
               )}
               {recordsState === 'error' ? <span className="field-help error-text">读取记录列表失败，可手动输入 Record ID。</span> : null}
               {!manualMode && zonesState === 'ok' && zones.length === 0 ? <span className="field-help">该 Token 下没有可访问的活跃 Zone，可手动输入 ID。</span> : null}
@@ -336,9 +352,14 @@ function TargetFormModal({
             </div>
             <div className="field">
               <label htmlFor="target-ttl">TTL（Cloudflare 最低 60 秒）</label>
-              <select id="target-ttl" value={ttl} onChange={(e) => setTtl(Number(e.target.value))} disabled={saving || proxied}>
-                {TTL_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
-              </select>
+              <SelectField
+                id="target-ttl"
+                value={String(ttl)}
+                onChange={(next) => setTtl(Number(next))}
+                disabled={saving || proxied}
+                placeholder="选择 TTL"
+                options={TTL_OPTIONS.map((opt) => ({ value: String(opt.value), label: opt.label }))}
+              />
               <span className="field-help">{proxied ? '橙云代理记录的 TTL 由 Cloudflare 自动管理。' : '较小的 TTL 能让下游缓存更快跟随切换，推荐 1 分钟。'}</span>
             </div>
           </div>

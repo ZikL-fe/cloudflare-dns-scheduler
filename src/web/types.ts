@@ -123,7 +123,9 @@ export interface BarkSettings {
   serverUrl: string;
   deviceKeyLast4: string | null;
   group: string;
-  level: BarkLevel;
+  level?: BarkLevel;
+  successLevel: BarkLevel;
+  failureLevel: BarkLevel;
   updatedAt: number | null;
 }
 
