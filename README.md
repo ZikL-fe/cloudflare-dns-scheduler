@@ -4,8 +4,8 @@
 
 TempoDNS 是一个面向多节点架构的自托管控制台：Web 页面完成所有配置，后台调度器持续把 Cloudflare 上指定记录的当前值与「该时段的期望值」对账，发现差异时通过 Cloudflare API 自动更新；所有凭据加密存储，所有关键操作写入审计日志。
 
-- **线上参考实例**：<https://cfdns.zikl.dev>（仅管理员可见，无默认密码）
-- **容器镜像**：`docker.zikl.dev/cloudflare-dns-scheduler:latest` / `:1.1.0`
+- **访问方式**：通过 HTTPS 反向代理访问控制台（仅管理员可见，无默认管理员、无默认密码）
+- **容器镜像**：`docker.zikl.dev/cloudflare-dns-scheduler:latest` / `:1.2.0`
 - **技术栈**：Node.js 22 · TypeScript · Fastify 5 · React 19 · Vite · SQLite (better-sqlite3) · Caddy（宿主 TLS 终止）
 
 ---
@@ -27,7 +27,7 @@ TempoDNS 是一个面向多节点架构的自托管控制台：Web 页面完成�
 | 审计日志 | 登录尝试、MFA 失败、改密、凭据变更、目标变更、调度暂停/恢复、每次 DNS 更新/失败/恢复、验证通过/异常与 Bark 投递失败，均不记录任何密钥 |
 | 切换日志 | 每次真实写入 Cloudflare 都生成独立切换记录：切换前值、实际值、触发方式（自动/手动）、写入成功/失败、错误信息、灰云/橙云标识、触发方式、写入成功/失败、验证状态、Bark 通知状态 |
 | 切换后 1 分钟 DNS 验证 | 成功切换 60 秒后，调度器通过 **Cloudflare DoH (1.1.1.1)** 和 **Google Public DNS** 检查公网解析；灰云记录要求全部解析器均返回期望值，橙云记录检查公网是否可解析。支持 A / AAAA / CNAME |
-| Bark 故障告警 | 切换失败、切换后 DNS 验证异常时，通过 Bark 官方 V2 `POST /push` JSON 接口推送手机通知；连续重试失败合并通知避免刷屏；支持自建 Bark 服务器、通知分组与中断级别，配置界面可发送测试通知 |
+| Bark 分级通知 | DNS 记录实际变更成功、切换失败或切换后 DNS 验证异常时，通过 Bark 官方 V2 `POST /push` JSON 接口推送手机通知；变更成功与变更失败消息等级可分别设置；连续重试失败合并通知避免刷屏；支持自建 Bark 服务器与通知分组，配置界面可发送测试通知 |
 | 运维控制 | 网页一键暂停/恢复自动调度、单个目标启停、手动「立即同步」；暂停期间仍会执行已到期的事后验证 |
 | 交付友好 | 多阶段 Docker 构建、非 root 运行、只读根文件系统、命名数据卷、健康检查、GitHub Actions CI |
 
@@ -105,29 +105,35 @@ openssl rand -base64 32        # MASTER_ENCRYPTION_KEY
 openssl rand -base64 32        # BOOTSTRAP_TOKEN
 ```
 
-`.env` 关键配置：
+`.env` 关键配置（完整模板与中文注释见 `.env.example`）：
 
-| 变量 | 必填 | 默认 | 说明 |
+| 变量 | 必填 | 默认值 / 合法范围 | 说明 |
 | --- | --- | --- | --- |
-| `MASTER_ENCRYPTION_KEY` | 是 | — | Base64 编码的 32 字节密钥；加密 Cloudflare Token 与 TOTP 密钥。丢失后无法解密已有凭据，需要重新录入 |
-| `BOOTSTRAP_TOKEN` | 是 | — | ≥24 字符的首次初始化引导令牌；管理员创建后即不可再用于初始化 |
-| `PUBLIC_ORIGIN` | 建议 | — | 浏览器访问的完整 HTTPS 来源，如 `https://cfdns.zikl.dev`；用于 Origin 校验；生产环境必须为 https |
-| `COOKIE_SECURE` | 生产 | `true` | 生产环境强制为 `true`，Cookie 带 `Secure` 与 `__Host-` 前缀 |
-| `TRUST_PROXY` | 生产 | `true` | 仅当应用端口只绑定在回环地址、由本机 Caddy 代理时启用，用于读取真实客户端 IP |
-| `PORT` / `HOST` | 否 | `8080` / `0.0.0.0` | 容器内监听地址（宿主机由 Compose 映射为 `127.0.0.1:${HOST_PORT}:8080`） |
-| `DATA_DIR` | 否 | `/data` | SQLite 数据库目录（Docker 命名卷） |
-| `SESSION_TTL_HOURS` | 否 | `12` | 会话绝对有效期（1–168） |
-| `SESSION_IDLE_MINUTES` | 否 | `30` | 会话空闲超时（5–1440） |
-| `SCHEDULER_INTERVAL_SECONDS` | 否 | `20` | 调度器 tick 间隔（5–3600 秒） |
-| `DRIFT_CHECK_SECONDS` | 否 | `300` | 对已同步记录重新读取 Cloudflare 检查外部漂移的周期（30–86400 秒） |
-| `CF_API_TIMEOUT_MS` | 否 | `12000` | Cloudflare API 请求超时（1000–60000 ms） |
-| `DNS_VERIFY_DELAY_SECONDS` | 否 | `60` | 成功切换后等待多少秒执行公网 DNS 验证（1–3600，生产保持 60） |
-| `BARK_TIMEOUT_MS` | 否 | `8000` | Bark 推送请求超时（1000–60000 ms） |
-| `HOST_PORT` | 否 | `28620` | Compose 在宿主机 `127.0.0.1` 上暴露的端口 |
-| `TEMPO_IMAGE` | 否 | `docker.zikl.dev/cloudflare-dns-scheduler:latest` | Compose 使用的镜像 |
-| `LOG_LEVEL` | 否 | `info` | pino 日志级别；日志已脱敏 Cookie/Authorization |
+| `MASTER_ENCRYPTION_KEY` | 是 | —；Base64 编码后必须正好 32 字节 | 用于 AES-256-GCM 加密 Cloudflare API Token、TOTP secret 与 Bark Device Key；生成命令 `openssl rand -base64 32`。**丢失或更换后已有密文无法解密**，需恢复原密钥，或重新录入 Token / 重新绑定 TOTP / 重填 Bark Device Key。 |
+| `BOOTSTRAP_TOKEN` | 是 | —；至少 24 字符 | 首次初始化管理员的一次性引导令牌，建议 `openssl rand -base64 32`。管理员创建后不再能用于初始化；但 `config.ts` 每次启动都校验其非空且 ≥24 字符，**不能从 `.env` 删除或留空**。 |
+| `APP_ENV` / `NODE_ENV` | 否 | 默认 `production` | 任一为 `test` 则测试模式，否则任一为 `development` 则开发模式，否则生产模式。生产环境强制校验 `PUBLIC_ORIGIN` 为 HTTPS 且 `COOKIE_SECURE=true`。Compose 固定注入 `APP_ENV=production`、`NODE_ENV=production`。 |
+| `PUBLIC_ORIGIN` | 建议/生产需要 | 无；必须为合法 URL，生产仅允许 `https://` | 浏览器访问控制台的完整 HTTPS 来源（例：`https://dns.example.com`），用于写请求 `Origin` 校验与 Bark 跳转链接；必须与实际访问域名一致。 |
+| `COOKIE_SECURE` | 生产必须 | 生产默认 `true`；支持 `true/false/1/0/yes/no` | 生产环境为 `false` 会启动失败；`true` 时会话 Cookie 带 `Secure` 与 `__Host-` 前缀。 |
+| `TRUST_PROXY` | 否 | 生产默认 `true` | 仅在应用端口只绑定回环地址、由本机可信反向代理（如 Caddy）转发时设为 `true`，用于正确读取客户端 IP；直接暴露公网应设为 `false`。 |
+| `LOG_LEVEL` | 否 | 默认 `info`（测试 `silent`） | pino 日志级别（`fatal/error/warn/info/debug/trace/silent`）；日志已脱敏 Cookie 与 `Authorization`。 |
+| `HOST` | 否 | 默认 `0.0.0.0` | 容器内监听地址；Compose 已将宿主机端口绑定为 `127.0.0.1:${HOST_PORT}:8080`，保持默认即可。 |
+| `PORT` | 否 | 默认 `8080`；`1–65535` | 容器内 HTTP 端口；Compose 强制覆盖为 `8080`，端口映射与 Dockerfile 健康检查也使用 `8080`，一般不要改。 |
+| `DATA_DIR` | 否 | 代码默认 `./data`，Compose 固定 `/data` | SQLite 数据库目录；Compose 强制覆盖为 `/data` 并挂载命名卷 `tempodns_data:/data`。 |
+| `DB_PATH` | 否 | 默认 `${DATA_DIR}/tempo.sqlite` | 数据库文件完整路径（当前容器内为 `/data/tempo.sqlite`）；一般无需设置，若修改须确保位于可写卷内。 |
+| `SESSION_TTL_HOURS` | 否 | 默认 `12`；`1–168` | 会话绝对有效期（小时），同时决定登录时 Cookie `Max-Age`；当前实现不随活动滑动延长绝对过期时间。 |
+| `SESSION_IDLE_MINUTES` | 否 | 默认 `30`；`5–1440` | 会话空闲超时（分钟）；超过该时长无请求即失效并需重新登录。 |
+| `SCHEDULER_INTERVAL_SECONDS` | 否 | 默认 `20`；`5–3600` | 调度器 tick 间隔（秒）。 |
+| `DRIFT_CHECK_SECONDS` | 否 | 默认 `300`；`30–86400` | 对已同步记录重新读取 Cloudflare 检查外部漂移的周期（秒）。 |
+| `CF_API_BASE` | 否 | 默认 `https://api.cloudflare.com/client/v4` | Cloudflare API 基地址；仅供运维在测试替身场景覆盖，生产保持默认。 |
+| `CF_API_TIMEOUT_MS` | 否 | 默认 `12000`；`1000–60000` | Cloudflare API 请求超时（毫秒）。 |
+| `DNS_VERIFY_DELAY_SECONDS` | 否 | 默认 `60`；`1–3600` | 成功切换后等待多少秒执行公网 DNS 验证（秒），生产建议保持 `60`。 |
+| `BARK_TIMEOUT_MS` | 否 | 默认 `8000`；`1000–60000` | Bark 推送请求超时（毫秒）。 |
+| `HOST_PORT` | 否（Compose） | 默认 `28620` | Compose 在宿主机 `127.0.0.1` 上暴露的端口；应用本身不读取。 |
+| `TEMPO_IMAGE` | 否（Compose） | 默认 `docker.zikl.dev/cloudflare-dns-scheduler:latest` | Compose 使用的容器镜像地址；应用本身不读取。 |
 
-生产模式的安全约束在启动时校验：`PUBLIC_ORIGIN` 必须为 `https://`，`COOKIE_SECURE` 不能为 `false`，密钥长度必须正确，配置不合法时进程直接退出并打印原因（不打印任何密钥）。
+> **Compose 覆盖提醒**：`docker-compose.yml` 的 `environment` 会强制覆盖 `NODE_ENV=production`、`APP_ENV=production`、`PORT=8080`、`DATA_DIR=/data`，只改 `.env` 里的同名值不会改变容器内实际配置。`HOST_PORT` 与 `TEMPO_IMAGE` 也是 Compose 变量，不会影响应用内部逻辑。
+
+生产模式的安全约束在启动时校验：`PUBLIC_ORIGIN` 必须为 `https://`，`COOKIE_SECURE` 不能为 `false`，密钥格式/长度必须正确，配置不合法时进程直接退出并打印原因（不打印任何密钥）。
 
 ### 3. Cloudflare API Token
 
@@ -140,7 +146,7 @@ Cloudflare Dashboard → **My Profile → API Tokens → Create Custom Token**�
 
 不需要账户级权限，不需要其他 Zone 的权限。TempoDNS 保存时先调用 `/user/tokens/verify` 再调用 `/zones` 校验读取权限；随后所有请求固定发往 `https://api.cloudflare.com/client/v4`（只允许运维通过环境变量 `CF_API_BASE` 为测试替身改地址）。
 
-### 4. 启动
+### 4. 启动与首次初始化
 
 ```bash
 docker compose up -d
@@ -148,21 +154,29 @@ docker compose ps
 docker compose logs -f --tail=100 tempodns
 ```
 
-服务启动后访问 `https://cfdns.zikl.dev`（或你的域名）进入首次初始化向导：
+服务启动后访问 `https://dns.example.com`（替换为与 `.env` 中 `PUBLIC_ORIGIN` 一致的 HTTPS 域名）进入首次初始化向导。**系统没有默认管理员、没有默认密码，也不在 `.env` 中配置管理员密码；没有任何绕过初始化向导的入口。**
 
-1. 输入 `.env` 中的 `BOOTSTRAP_TOKEN`，创建管理员用户名与强密码。
-2. 扫描页面上的二维码绑定 TOTP 认证器（或手动输入密钥），输入 6 位验证码确认。
-3. **立即离线保存页面一次性展示的 8 个恢复码**。勾选确认后进入控制台。
-4. 在 **Cloudflare 凭据** 中添加 Token，在 **解析目标** 中创建目标与分时规则。
+初始化分 3 步：
 
-系统没有默认管理员、没有默认密码，也没有任何绕过初始化向导的入口。
+1. **管理员账户**
+   - 输入 `.env` 中的 `BOOTSTRAP_TOKEN`（仅首次初始化使用，至少 24 字符）。
+   - 管理员用户名：3–32 位，仅允许字母、数字、下划线 `_`、点 `.`、连字符 `-`（正则 `^[a-zA-Z0-9_.-]{3,32}$`）。
+   - 管理员密码：12–128 个字符，必须包含大写字母、小写字母、数字、特殊符号中的至少三类，且不能是单一字符重复；后端使用 Argon2id（64 MiB 内存、3 次迭代、随机盐）哈希存储，不保存明文密码。
+2. **绑定 TOTP 双因素认证**
+   - 页面展示二维码和手动密钥（仅本次绑定会话展示），可用 Google Authenticator、1Password、Bitwarden 等任意 TOTP 认证器扫描或手动录入。
+   - 绑定会话有效期为 15 分钟（最多 5 次验证码尝试）；输入认证器 6 位动态码确认（RFC 6238 TOTP，SHA-1，30 秒周期，时间步防重放）。
+   - 若账户已创建但未完成 TOTP 绑定，页面会进入“继续绑定双因素认证”模式，可用用户名和密码通过 `/api/setup/resume` 恢复绑定，无需重新使用引导令牌。
+3. **保存一次性恢复码**
+   - 绑定成功会生成 **8 个一次性恢复码**（仅存哈希，每个可代替动态码登录一次，且只展示这一次）；请立即离线保存并勾选确认，然后进入控制台。
+
+初始化完成后：`BOOTSTRAP_TOKEN` 不再能用于初始化（再次调用 `/api/setup` 返回已初始化）；但服务启动时仍会校验该键存在且 ≥24 字符，**不能从 `.env` 删除或留空**，可保留或替换为新的 `openssl rand -base64 32` 随机值后重建容器生效。后续在 **Cloudflare 凭据** 中添加 Token，在 **解析目标** 中创建目标与分时规则。
 
 ### 5. Caddy 反向代理（HTTPS）
 
 应用端口只绑定 `127.0.0.1:28620`，由宿主 Caddy 自动签发与终止 TLS：
 
 ```caddyfile
-cfdns.zikl.dev {
+dns.example.com {
     reverse_proxy 127.0.0.1:28620
 }
 ```
@@ -211,10 +225,11 @@ Caddy 会自动管理 Let's Encrypt 证书并将 HTTP 308 重定向到 HTTPS。�
    - **Bark 服务器地址**：默认官方 `https://api.day.app`；自建 Bark 服务器填公网 `http(s)://域名[:端口][/路径前缀]`。为防 SSRF，拒绝 localhost、私网/回环/链路本地 IP、`.local/.internal` 域名、带用户名密码或查询串的 URL。
    - **Device Key**：至少 8 位的设备密钥，使用 **AES-256-GCM** 加密存储，页面只显示末 4 位；编辑时留空保持原密钥。
    - **通知分组**：默认为 `TempoDNS`，同组通知在 Bark 内聚合。
-   - **中断级别**：`active`（默认）/ `timeSensitive`（时效性）/ `passive`（静默）/ `critical`（重要警告，需 Bark 授权）。
+   - **变更成功消息等级**（`successLevel`）：`active` / `timeSensitive` / `passive` / `critical`，用于 DNS 记录真实变更成功通知。
+   - **变更失败消息等级**（`failureLevel`）：同上四种取值，用于 DNS 切换失败及切换后 60 秒公网验证异常告警；两个等级可在设置页分别配置。
    - **启用 Bark 告警** 开关；保存后点击 **发送测试通知**，后端调用已保存配置并提示结果。
 3. 通知内容采用官方 V2 JSON：`POST {server}/push`，请求体包含 `device_key`、`title`、`body`、`group`、`level`、`url`（点击打开 TempoDNS 的切换日志页）。成功响应为 HTTP 200 且 JSON `code=200`；网络错误、超时、非 200 或 Bark 错误码都会写入切换日志的 `barkStatus/barkError` 与审计日志（`bark.failed` / `bark.test_failed`），不记录 Device Key。
-4. 触发条件：Cloudflare 切换失败（每次失败周期首次）、或切换 60 秒后 DNS 验证异常。切换成功且验证通过不推送；Bark 未配置/未启用/重复失败被抑制都会显示在切换日志中。
+4. 触发条件：DNS 记录真实变更成功时发送“切换成功”通知（使用成功等级）；Cloudflare 切换失败（每次失败周期首次）或切换 60 秒后 DNS 验证异常时发送失败告警（使用失败等级）。未发生实际变更（`unchanged`）不推送；验证通过不重复推送且不覆盖成功通知的投递状态；Bark 未配置/未启用/重复失败被抑制都会显示在切换日志中。
 5. 参考 Bark 官方文档：<https://bark.day.app/#/en-us/tutorial>、<https://bark.day.app/#/en-us/params>；本项目按 Bark Server V2 API 实现。
 
 ### 仪表盘与审计
@@ -246,12 +261,14 @@ Caddy 会自动管理 Let's Encrypt 证书并将 HTTP 308 重定向到 HTTPS。�
 | Web 加固 | Helmet CSP（`default-src 'self'`, `script-src 'self'`, 无外部脚本/字体/CDN, `frame-ancestors 'none'`）、HSTS、升级不安全请求、COOP/CORP、`nosniff`、`no-referrer`、API `no-store`、`X-Robots-Tag: noindex` |
 | 日志 | pino 对 Cookie/Authorization/Set-Cookie 脱敏；审计日志严格白名单内容；错误响应不回显堆栈；Cloudflare 错误文案统一映射 |
 | 容器 | 多阶段构建、非 root `node` 用户、`tini` 作为 PID1、只读根文件系统、tmpfs `/tmp`、`cap_drop: ALL`、`no-new-privileges`、PID 限制、内存限制、日志轮转、健康检查 |
-| 供应链 | `package-lock.json` 锁定依赖；GitHub Actions 执行 typecheck + 44 项自动化测试 + 构建 + Docker 构建 |
+| 供应链 | `package-lock.json` 锁定依赖；GitHub Actions 执行 typecheck + 47 项自动化测试 + 构建 + Docker 构建 |
 
-### 账号恢复
+### 账号、密码与 2FA 管理
 
-- 丢失认证器：使用保存的恢复码登录（每个仅一次）。若全部恢复码也丢失，删除 `tempodns_data` 卷后重新初始化即可恢复服务（Cloudflare Token 需重新录入，Cloudflare 上已有记录不受影响）。
-- 修改密码后当前会话全部失效，需用新密码重新完成密码 + TOTP 登录。
+- **修改管理员密码**：`安全设置 → 修改管理员密码`。需提供当前密码、新密码和确认密码；新密码必须符合 12–128 个字符、至少包含大小写字母/数字/特殊符号中的三类、不能与旧密码相同。成功后后端会用 Argon2id 重新哈希，**删除该管理员全部会话**并清除当前 Cookie，必须用新密码 + TOTP 动态码重新登录。
+- **重新生成恢复码**：`安全设置 → 重新生成恢复码`。需要当前密码 + 当前 TOTP 动态码；生成 8 个新恢复码并立即作废旧恢复码，新恢复码只展示一次。
+- **丢失认证器**：在登录 MFA 页面选择“使用恢复码登录”，每个恢复码可代替动态码登录一次。当前版本没有“免旧 TOTP 重新绑定新认证器”的接口；若恢复码全部丢失，按下方最终恢复方案重新初始化。
+- **忘记密码 / 丢失 2FA 且无可用恢复码**：系统没有自助“忘记密码”接口、邮件重置或 CLI 重置密码工具。文档提供的最终恢复方式是删除 `tempodns_data` 数据卷后重新初始化：本地 SQLite 中的管理员、加密凭据、解析目标、规则、切换日志、审计日志与 Bark 配置会丢失，需重新录入 Cloudflare Token（Cloudflare 上已有 DNS 记录不受影响）。
 
 ### 备份与密钥
 
@@ -261,7 +278,9 @@ docker run --rm -v tempodns_data:/data -v "$PWD/backups:/backup" alpine \
   sh -c 'tar czf /backup/tempodns-$(date +%Y%m%d-%H%M%S).tgz -C /data .'
 ```
 
-将 `MASTER_ENCRYPTION_KEY` 保存在密码管理器中，**不要**与备份放在同一位置。轮换主密钥需重新录入 Cloudflare Token 与重新绑定 TOTP；轮换 Token 可直接在凭据编辑中填写新 Token，校验通过后原子替换。
+- 将 `MASTER_ENCRYPTION_KEY` 单独保存在密码管理器中，**不要**与数据库备份放在同一位置。
+- **丢失 `MASTER_ENCRYPTION_KEY`**：数据库中的 Cloudflare API Token、TOTP secret 与 Bark Device Key 均无法解密，需要恢复原密钥，或重新录入 Token、重新绑定 TOTP、重新填写 Bark Device Key。
+- **轮换主密钥**：需重新录入 Cloudflare Token、重新绑定 TOTP 并重填 Bark Device Key；轮换 Cloudflare Token 可直接在凭据编辑中填写新 Token，校验通过后原子替换。
 
 ---
 
@@ -270,7 +289,7 @@ docker run --rm -v tempodns_data:/data -v "$PWD/backups:/backup" alpine \
 ### 本地构建并启动
 
 ```bash
-docker build -t docker.zikl.dev/cloudflare-dns-scheduler:1.1.0 \
+docker build -t docker.zikl.dev/cloudflare-dns-scheduler:1.2.0 \
              -t docker.zikl.dev/cloudflare-dns-scheduler:latest .
 docker compose up -d --force-recreate
 ```
@@ -279,7 +298,7 @@ docker compose up -d --force-recreate
 
 ```bash
 docker login docker.zikl.dev
-docker push docker.zikl.dev/cloudflare-dns-scheduler:1.1.0
+docker push docker.zikl.dev/cloudflare-dns-scheduler:1.2.0
 docker push docker.zikl.dev/cloudflare-dns-scheduler:latest
 ```
 
@@ -287,10 +306,10 @@ docker push docker.zikl.dev/cloudflare-dns-scheduler:latest
 
 ```bash
 docker build \
-  --build-arg VERSION=1.1.0 \
+  --build-arg VERSION=1.2.0 \
   --build-arg VCS_REF="$(git rev-parse --short HEAD)" \
   --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-  -t docker.zikl.dev/cloudflare-dns-scheduler:1.1.0 \
+  -t docker.zikl.dev/cloudflare-dns-scheduler:1.2.0 \
   -t docker.zikl.dev/cloudflare-dns-scheduler:latest .
 ```
 
@@ -324,7 +343,7 @@ docker image prune -f
 ```bash
 npm ci
 npm run typecheck      # 服务端 + 前端 TypeScript 严格检查
-npm test               # Vitest：schedule / crypto / DoH 验证 / Bark / API 集成 / Modal 焦点回归，共 44 项
+npm test               # Vitest：schedule / crypto / DoH 验证 / Bark / API 集成 / Modal 焦点回归，共 47 项
 npm run build          # tsc 服务端 + Vite 前端 -> dist/
 npm start              # 需提供环境变量，见 .env.example
 ```
@@ -362,8 +381,8 @@ node dist/server/index.js
 | GET/POST/PATCH/DELETE | `/api/targets` · `/api/targets/:id` | 目标及规则增删改查 |
 | POST | `/api/targets/:id/apply` | 立即同步（强制读取并按当前期望值写入） |
 | GET | `/api/switches?filter=&limit=&offset=` | 分页切换日志与验证详情；`filter`: `all` / `pending` / `passed` / `verify_failed` / `failed`，同时返回全局统计 |
-| GET/PUT | `/api/notifications/bark` | 读取/保存 Bark 设置；GET 仅返回 Device Key 末 4 位，PUT 留空 `deviceKey` 保持原密钥 |
-| POST | `/api/notifications/bark/test` | 使用已保存配置发送 Bark 测试通知（官方 V2 `/push` JSON） |
+| GET/PUT | `/api/notifications/bark` | 读取/保存 Bark 设置（含 `successLevel` / `failureLevel` 独立等级及兼容字段 `level`）；GET 仅返回 Device Key 末 4 位，PUT 留空 `deviceKey` 保持原密钥 |
+| POST | `/api/notifications/bark/test` | 使用已保存配置发送 Bark 测试通知（默认成功等级；可传 `{ "kind": "failure" }` 测试失败等级；官方 V2 `/push` JSON） |
 | GET | `/api/audit?limit=&offset=&action=` | 分页审计日志（`action` 为前缀，如 `dns.`、`auth.`、`bark.`；支持下划线完整匹配） |
 | POST | `/api/scheduler` | `{ "paused": true | false }` 暂停/恢复自动调度（已有待验证任务仍会执行） |
 
@@ -404,7 +423,7 @@ cloudflare-dns-scheduler/
 │       │         Integrations.tsx, Switches.tsx, Activity.tsx, Settings.tsx
 │       └── styles.css          # 深色运营控制台设计系统 + 响应式
 ├── public/favicon.svg
-└── tests/                      # schedule · crypto · dns-verifier · modal-focus · api (44 tests)
+└── tests/                      # schedule · crypto · dns-verifier · modal-focus · api (47 tests)
 ```
 
 ---
