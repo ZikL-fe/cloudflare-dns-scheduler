@@ -163,7 +163,7 @@ function SwitchCard({ entry, now }: { entry: SwitchLogEntry; now: number }) {
   );
 }
 
-export function SwitchesPage({ csrf: _csrf, navigate }: { csrf: string; navigate: Navigate }) {
+export function SwitchesPage({ navigate }: { navigate: Navigate }) {
   const [filter, setFilter] = useState<SwitchFilter>('all');
   const [entries, setEntries] = useState<SwitchLogEntry[]>([]);
   const [total, setTotal] = useState(0);
@@ -265,7 +265,7 @@ export function SwitchesPage({ csrf: _csrf, navigate }: { csrf: string; navigate
         <section className="panel empty-state large">
           <div className="empty-orbit small" aria-hidden="true"><ArrowLeftRight size={34} /></div>
           <h3>{filter === 'all' ? '还没有 DNS 切换记录' : `没有“${FILTER_LABELS[filter]}”的记录`}</h3>
-          <p>{filter === 'all' ? '当调度器或手动立即同步真正改变 Cloudflare 上的记录值时，这里会出现第一条日志；一分零后自动进行 DNS 验证并展示结果。' : '可以切换其他状态查看，或回到全部切换记录。'}</p>
+          <p>{filter === 'all' ? '当调度器或手动立即同步真正改变 Cloudflare 上的记录值时，这里会出现第一条日志；一分钟后自动进行 DNS 验证并展示结果。' : '可以切换其他状态查看，或回到全部切换记录。'}</p>
           {filter !== 'all' ? <div className="empty-actions"><button type="button" className="btn btn-secondary" onClick={() => setFilter('all')}>查看全部记录</button></div> : null}
         </section>
       ) : (

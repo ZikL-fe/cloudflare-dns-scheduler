@@ -74,6 +74,11 @@ class AttemptThrottle {
   }
 
   fail(key: string, now = Date.now()): number {
+    if (this.attempts.size > 500) {
+      for (const [k, v] of this.attempts) {
+        if (v.blockedUntil <= now && now - v.first > 15 * 60_000) this.attempts.delete(k);
+      }
+    }
     let entry = this.attempts.get(key);
     if (!entry || now - entry.first > 15 * 60_000) {
       entry = { count: 0, first: now, blockedUntil: 0 };
@@ -146,13 +151,23 @@ export class AuthService {
     for (const key of keys) this.throttle.clear(key);
   }
 
-  private async createEnrollment(user: UserRow): Promise<EnrollmentBundle> {
-    const now = Date.now();
-    const secret = decryptSecret(
+  private decryptTotpSecret(user: UserRow): string {
+    return decryptSecret(
       { ct: user.totp_secret_ct!, iv: user.totp_secret_iv!, tag: user.totp_secret_tag! },
       this.config.masterKey,
       `totp:${user.id}`,
     );
+  }
+
+  private replaceRecoveryCodes(userId: string, codes: string[]): void {
+    this.db.prepare('DELETE FROM recovery_codes WHERE user_id = ?').run(userId);
+    const insert = this.db.prepare('INSERT INTO recovery_codes (user_id, code_hash) VALUES (?, ?)');
+    for (const code of codes) insert.run(userId, hashRecoveryCode(code));
+  }
+
+  private async createEnrollment(user: UserRow): Promise<EnrollmentBundle> {
+    const now = Date.now();
+    const secret = this.decryptTotpSecret(user);
     const enrollmentToken = randomToken(32);
     this.db.prepare('DELETE FROM mfa_challenges WHERE user_id = ? AND purpose = ?').run(user.id, 'enroll');
     this.db.prepare(
@@ -245,11 +260,7 @@ export class AuthService {
     }
     const user = this.db.prepare('SELECT * FROM users WHERE id = ?').get(challenge.user_id) as UserRow | undefined;
     if (!user || user.totp_enabled !== 0) throw new HttpError(409, '账户已完成绑定，请直接登录', 'already_enrolled');
-    const secret = decryptSecret(
-      { ct: user.totp_secret_ct!, iv: user.totp_secret_iv!, tag: user.totp_secret_tag! },
-      this.config.masterKey,
-      `totp:${user.id}`,
-    );
+    const secret = this.decryptTotpSecret(user);
     const result = verifyTotp(secret, input.code.trim(), now);
     if (!result.valid || result.step <= user.totp_last_step) {
       this.db.prepare('UPDATE mfa_challenges SET attempts = attempts + 1 WHERE token_hash = ?').run(tokenHash);
@@ -261,9 +272,7 @@ export class AuthService {
     const tx = this.db.transaction(() => {
       this.db.prepare('UPDATE users SET totp_enabled = 1, totp_last_step = ? WHERE id = ?').run(result.step, user.id);
       this.db.prepare('UPDATE mfa_challenges SET consumed_at = ? WHERE token_hash = ?').run(now, tokenHash);
-      this.db.prepare('DELETE FROM recovery_codes WHERE user_id = ?').run(user.id);
-      const insert = this.db.prepare('INSERT INTO recovery_codes (user_id, code_hash) VALUES (?, ?)');
-      for (const code of recoveryCodes) insert.run(user.id, hashRecoveryCode(code));
+      this.replaceRecoveryCodes(user.id, recoveryCodes);
     });
     tx();
 
@@ -323,11 +332,7 @@ export class AuthService {
     let totpStep = 0;
 
     if (/^\d{6}$/.test(code)) {
-      const secret = decryptSecret(
-        { ct: user.totp_secret_ct!, iv: user.totp_secret_iv!, tag: user.totp_secret_tag! },
-        this.config.masterKey,
-        `totp:${user.id}`,
-      );
+      const secret = this.decryptTotpSecret(user);
       const result = verifyTotp(secret, code, now);
       if (result.valid && result.step > user.totp_last_step) {
         valid = true;
@@ -438,11 +443,7 @@ export class AuthService {
     if (!(await verifyPassword(user.password_hash, input.password))) {
       throw new HttpError(400, '密码不正确', 'invalid_current_password');
     }
-    const secret = decryptSecret(
-      { ct: user.totp_secret_ct!, iv: user.totp_secret_iv!, tag: user.totp_secret_tag! },
-      this.config.masterKey,
-      `totp:${user.id}`,
-    );
+    const secret = this.decryptTotpSecret(user);
     const result = verifyTotp(secret, input.code.trim(), Date.now());
     if (!result.valid || result.step <= user.totp_last_step) {
       throw new HttpError(400, '验证码不正确或已被使用', 'invalid_totp');
@@ -450,9 +451,7 @@ export class AuthService {
     const codes = generateRecoveryCodes();
     const tx = this.db.transaction(() => {
       this.db.prepare('UPDATE users SET totp_last_step = ? WHERE id = ?').run(result.step, user.id);
-      this.db.prepare('DELETE FROM recovery_codes WHERE user_id = ?').run(user.id);
-      const insert = this.db.prepare('INSERT INTO recovery_codes (user_id, code_hash) VALUES (?, ?)');
-      for (const code of codes) insert.run(user.id, hashRecoveryCode(code));
+      this.replaceRecoveryCodes(user.id, codes);
     });
     tx();
     this.audit.log({ actor: user.username, action: 'auth.recovery_regenerated', resourceType: 'user', resourceId: user.id, summary: '已重新生成双因素恢复码', ip: meta.ip });

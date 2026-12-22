@@ -100,6 +100,21 @@ export function getRules(db: Db, targetId: string): RuleRow[] {
   return db.prepare('SELECT * FROM rules WHERE target_id = ? ORDER BY sort_order ASC, created_at ASC').all(targetId) as RuleRow[];
 }
 
+/** Loads all rules grouped by target_id in a single query to avoid N+1 reads. */
+export function getAllRulesMap(db: Db): Map<string, RuleRow[]> {
+  const rows = db.prepare('SELECT * FROM rules ORDER BY target_id ASC, sort_order ASC, created_at ASC').all() as RuleRow[];
+  const map = new Map<string, RuleRow[]>();
+  for (const row of rows) {
+    let list = map.get(row.target_id);
+    if (!list) {
+      list = [];
+      map.set(row.target_id, list);
+    }
+    list.push(row);
+  }
+  return map;
+}
+
 export function ruleRowToDto(row: RuleRow): RuleDto {
   return {
     id: row.id,
@@ -113,7 +128,11 @@ export function ruleRowToDto(row: RuleRow): RuleDto {
   };
 }
 
-export function targetRowToDto(db: Db, row: TargetRow, options: { rules?: boolean; integrationName?: string } = {}): Record<string, unknown> {
+export function targetRowToDto(
+  db: Db,
+  row: TargetRow,
+  options: { rules?: boolean; rulesData?: RuleRow[]; integrationName?: string } = {},
+): Record<string, unknown> {
   const integration = options.integrationName
     ? { name: options.integrationName }
     : (db.prepare('SELECT name FROM integrations WHERE id = ?').get(row.integration_id) as { name: string } | undefined);
@@ -141,9 +160,18 @@ export function targetRowToDto(db: Db, row: TargetRow, options: { rules?: boolea
     updatedAt: row.updated_at,
   };
   if (options.rules !== false) {
-    dto.rules = getRules(db, row.id).map(ruleRowToDto);
+    const ruleRows = options.rulesData ?? getRules(db, row.id);
+    dto.rules = ruleRows.map(ruleRowToDto);
   }
   return dto;
+}
+
+export function normalizeSafe(type: string, value: string): string {
+  try {
+    return normalizeRecordValue(type, value);
+  } catch {
+    return value;
+  }
 }
 
 export function normalizeRecordValue(type: string, rawValue: unknown): string {

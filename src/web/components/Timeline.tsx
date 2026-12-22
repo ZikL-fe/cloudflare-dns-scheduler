@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import { buildTimeline, parseTimeString, type ScheduleRuleLike } from '../../shared/schedule';
 import { formatTime } from '../format';
 
@@ -26,7 +26,7 @@ export function colorsFor(defaultValue: string, rules: TimelineRuleInput[]): Map
   return colors;
 }
 
-export function Timeline({
+export const Timeline = memo(function Timeline({
   defaultValue,
   rules,
   timezone,
@@ -120,4 +120,4 @@ export function Timeline({
       ) : null}
     </div>
   );
-}
+});

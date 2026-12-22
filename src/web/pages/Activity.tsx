@@ -33,7 +33,7 @@ function ToneIcon({ tone }: { tone: AuditTone }) {
   return <Clock size={17} aria-hidden="true" />;
 }
 
-export function ActivityPage({ csrf: _csrf }: { csrf: string }) {
+export function ActivityPage() {
   const [filter, setFilter] = useState('');
   const [entries, setEntries] = useState<AuditEntry[]>([]);
   const [total, setTotal] = useState(0);

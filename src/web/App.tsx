@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
-  Activity,
   ArrowLeftRight,
   Globe2,
   KeyRound,
@@ -144,8 +143,6 @@ function AppInner() {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [togglingScheduler, setTogglingScheduler] = useState(false);
-  const routeRef = useRef(route);
-  routeRef.current = route;
 
   const refreshAuth = useCallback(async () => {
     const data = await api<AuthStatus>('GET', '/api/auth/status');
@@ -361,14 +358,14 @@ function AppInner() {
           ) : activeRoute === '/integrations' ? (
             <IntegrationsPage csrf={csrf} navigate={navigate} refreshStatus={refreshStatus} />
           ) : activeRoute === '/switches' ? (
-            <SwitchesPage csrf={csrf} navigate={navigate} />
+            <SwitchesPage navigate={navigate} />
           ) : activeRoute === '/activity' ? (
-            <ActivityPage csrf={csrf} />
+            <ActivityPage />
           ) : activeRoute === '/settings' ? (
             <SettingsPage user={auth.user} csrf={csrf} onLoggedOut={handleLoggedOut} />
           ) : null}
         </main>
-        <footer className="app-footer"><span>TempoDNS v1.1.0</span><span>时间驱动 · 最小权限 · 全链路审计</span></footer>
+        <footer className="app-footer"><span>TempoDNS v1.2.0</span><span>时间驱动 · 最小权限 · 全链路审计</span></footer>
       </div>
     </div>
   );

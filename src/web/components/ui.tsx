@@ -12,12 +12,10 @@ import {
   AlertCircle,
   AlertTriangle,
   Check,
-  CheckCircle2,
   Copy,
   Download,
   Eye,
   EyeOff,
-  Info,
   LoaderCircle,
   X,
 } from 'lucide-react';
@@ -387,5 +385,28 @@ export function ErrorAlert({ children, id }: { children: ReactNode; id?: string 
       <AlertCircle size={18} aria-hidden="true" />
       <div>{children}</div>
     </div>
+  );
+}
+
+export function isStrongPassword(password: string): boolean {
+  const classes = [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z0-9]/].filter((r) => r.test(password)).length;
+  return password.length >= 12 && classes >= 3;
+}
+
+export function PasswordChecklist({ password, ariaLabel = '密码要求' }: { password: string; ariaLabel?: string }) {
+  const classes = [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z0-9]/].filter((r) => r.test(password)).length;
+  const items = [
+    { ok: password.length >= 12, label: '至少 12 个字符' },
+    { ok: classes >= 3, label: '包含大小写字母、数字、特殊符号中的至少三类' },
+  ];
+  return (
+    <ul className="password-checks" aria-label={ariaLabel}>
+      {items.map((item) => (
+        <li key={item.label} className={item.ok ? 'ok' : ''}>
+          {item.ok ? <Check size={13} aria-hidden="true" /> : <X size={13} aria-hidden="true" />}
+          {item.label}
+        </li>
+      ))}
+    </ul>
   );
 }

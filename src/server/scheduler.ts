@@ -6,7 +6,7 @@ import type { AuditLogger } from './audit.js';
 import type { BarkMessage, BarkNotifier } from './bark.js';
 import type { DnsVerificationResult, DnsVerifier } from './dns-verifier.js';
 import { computeDesired, findNextTransition, type ScheduleRuleLike, type DesiredState } from '../shared/schedule.js';
-import { decryptIntegrationToken, getIntegration, getRules, getTarget, normalizeRecordValue, type RuleRow, type TargetRow } from './targets.js';
+import { decryptIntegrationToken, getIntegration, getRules, getTarget, normalizeSafe, type RuleRow, type TargetRow } from './targets.js';
 import type { SwitchLogRow } from './switch-logs.js';
 
 export type SyncStatus = 'updated' | 'unchanged' | 'failed' | 'skipped' | 'not_found';
@@ -54,16 +54,22 @@ export function ruleRowsToSchedule(rules: RuleRow[]): ScheduleRuleLike[] {
   }));
 }
 
-export function desiredForTarget(db: Db, target: { id: string; default_value: string; timezone: string }, now: Date = new Date()): DesiredState {
-  return computeDesired(target.default_value, ruleRowsToSchedule(getRules(db, target.id)), target.timezone, now);
+export function desiredForTarget(
+  db: Db,
+  target: { id: string; default_value: string; timezone: string },
+  now: Date = new Date(),
+  rules?: RuleRow[],
+): DesiredState {
+  return computeDesired(target.default_value, ruleRowsToSchedule(rules ?? getRules(db, target.id)), target.timezone, now);
 }
 
 export function nextTransitionForTarget(
   db: Db,
   target: { id: string; default_value: string; timezone: string },
   from: Date = new Date(),
+  rules?: RuleRow[],
 ): ReturnType<typeof findNextTransition> {
-  return findNextTransition(target.default_value, ruleRowsToSchedule(getRules(db, target.id)), target.timezone, from);
+  return findNextTransition(target.default_value, ruleRowsToSchedule(rules ?? getRules(db, target.id)), target.timezone, from);
 }
 
 export class SchedulerService {
@@ -231,52 +237,7 @@ export class SchedulerService {
       previousValue = liveValue;
 
       if (liveValue !== desired.value) {
-        const patched = await this.cloudflare.patchRecord(integrationToken, target.zone_id, target.record_id, {
-          type: target.record_type,
-          name: target.record_name,
-          content: desired.value,
-          ttl: target.proxied === 1 ? 1 : target.ttl,
-          proxied: target.proxied === 1,
-        });
-        const finalValue = normalizeSafe(target.record_type, patched.content || desired.value);
-        this.db.prepare(
-          `UPDATE targets SET last_value = ?, last_checked_at = ?, last_applied_at = ?, last_error = NULL,
-           failure_count = 0, next_retry_at = 0 WHERE id = ?`,
-        ).run(finalValue, now, now, target.id);
-        const switchLogId = this.recordSuccessfulSwitch(target, desired.value, liveValue, finalValue, trigger, now);
-        const ruleText = desired.source === 'rule' && desired.ruleLabel ? `（规则：${desired.ruleLabel}）` : '（兜底值）';
-        this.audit.log({
-          actor,
-          action: 'dns.updated',
-          resourceType: 'target',
-          resourceId: target.id,
-          summary: `${target.record_name} 已更新为 ${finalValue} ${ruleText}`.trim(),
-          metadata: {
-            targetId: target.id,
-            recordName: target.record_name,
-            recordType: target.record_type,
-            from: liveValue,
-            to: finalValue,
-            source: desired.source,
-            ruleId: desired.ruleId,
-            ruleLabel: desired.ruleLabel,
-            trigger,
-            verifyInSeconds: Math.round(this.config.dnsVerifyDelayMs / 1000),
-          },
-        });
-        try {
-          const delivery = await this.sendAlert('success', {
-            title: 'TempoDNS · DNS 切换成功',
-            body: this.successBody(target, liveValue, finalValue, trigger, now),
-          }, 'switch_success', switchLogId);
-          if (switchLogId !== null) {
-            this.db.prepare('UPDATE switch_logs SET bark_status = ?, bark_error = ?, updated_at = ? WHERE id = ?')
-              .run(delivery.status, delivery.error, now, switchLogId);
-          }
-        } catch (error) {
-          console.error('[scheduler] failed to persist success notification status', error instanceof Error ? error.name : 'unknown');
-        }
-        return { targetId, status: 'updated', desired: desired.value, value: finalValue, ruleLabel: desired.ruleLabel };
+        return await this.applyDesiredValue(target, integrationToken, liveValue, desired, trigger, actor, now);
       }
 
       this.db.prepare(
@@ -300,6 +261,63 @@ export class SchedulerService {
       }
       return this.markFailed(target, target.failure_count, now, actor, message, { desiredValue: desired.value, previousValue, trigger });
     }
+  }
+
+  private async applyDesiredValue(
+    target: TargetRow,
+    integrationToken: string,
+    liveValue: string,
+    desired: DesiredState,
+    trigger: 'schedule' | 'manual',
+    actor: string,
+    now: number,
+  ): Promise<SyncResult> {
+    const patched = await this.cloudflare.patchRecord(integrationToken, target.zone_id, target.record_id, {
+      type: target.record_type,
+      name: target.record_name,
+      content: desired.value,
+      ttl: target.proxied === 1 ? 1 : target.ttl,
+      proxied: target.proxied === 1,
+    });
+    const finalValue = normalizeSafe(target.record_type, patched.content || desired.value);
+    this.db.prepare(
+      `UPDATE targets SET last_value = ?, last_checked_at = ?, last_applied_at = ?, last_error = NULL,
+       failure_count = 0, next_retry_at = 0 WHERE id = ?`,
+    ).run(finalValue, now, now, target.id);
+    const switchLogId = this.recordSuccessfulSwitch(target, desired.value, liveValue, finalValue, trigger, now);
+    const ruleText = desired.source === 'rule' && desired.ruleLabel ? `（规则：${desired.ruleLabel}）` : '（兜底值）';
+    this.audit.log({
+      actor,
+      action: 'dns.updated',
+      resourceType: 'target',
+      resourceId: target.id,
+      summary: `${target.record_name} 已更新为 ${finalValue} ${ruleText}`.trim(),
+      metadata: {
+        targetId: target.id,
+        recordName: target.record_name,
+        recordType: target.record_type,
+        from: liveValue,
+        to: finalValue,
+        source: desired.source,
+        ruleId: desired.ruleId,
+        ruleLabel: desired.ruleLabel,
+        trigger,
+        verifyInSeconds: Math.round(this.config.dnsVerifyDelayMs / 1000),
+      },
+    });
+    try {
+      const delivery = await this.sendAlert('success', {
+        title: 'TempoDNS · DNS 切换成功',
+        body: this.successBody(target, liveValue, finalValue, trigger, now),
+      }, 'switch_success', switchLogId);
+      if (switchLogId !== null) {
+        this.db.prepare('UPDATE switch_logs SET bark_status = ?, bark_error = ?, updated_at = ? WHERE id = ?')
+          .run(delivery.status, delivery.error, now, switchLogId);
+      }
+    } catch (error) {
+      console.error('[scheduler] failed to persist success notification status', error instanceof Error ? error.name : 'unknown');
+    }
+    return { targetId: target.id, status: 'updated', desired: desired.value, value: finalValue, ruleLabel: desired.ruleLabel };
   }
 
   private recordSuccessfulSwitch(
@@ -464,60 +482,62 @@ export class SchedulerService {
     ).all(now) as SwitchLogRow[];
     const outcomes: VerificationOutcome[] = [];
     for (const row of rows) {
-      const expected = row.final_value ?? row.desired_value;
-      let result: DnsVerificationResult;
-      try {
-        result = await this.verifier.verify(
-          { recordName: row.record_name, recordType: row.record_type, expectedValue: expected, proxied: row.proxied === 1 },
-          now,
-        );
-      } catch (error) {
-        result = {
-          passed: false, checkedAt: now, recordName: row.record_name, recordType: row.record_type, proxied: row.proxied === 1,
-          queryType: row.record_type, expected,
-          resolvers: [{ resolver: 'DNS 验证器', endpoint: '', passed: false, observed: [], error: error instanceof Error ? error.message.slice(0, 180) : '验证执行异常' }],
-        };
-      }
-      const passed = result.passed;
-      const failureDescription = this.describeResolverFailures(result);
-      let barkStatus = 'not_required';
-      let barkError: string | null = null;
-      if (!passed) {
-        const delivery = await this.sendAlert('failure', {
-          title: 'TempoDNS · DNS 切换后验证异常',
-          body: this.verificationBody(row, result, failureDescription, now),
-        }, 'verification_failure', row.id);
-        barkStatus = delivery.status;
-        barkError = delivery.error;
-      } else if (row.bark_status === null) {
-        barkStatus = 'not_required';
-      } else {
-        // Preserve the delivery status recorded when the successful DNS change notification was sent.
-        barkStatus = row.bark_status;
-        barkError = row.bark_error;
-      }
-      if (passed && row.bark_status !== null) {
-        this.db.prepare(
-          `UPDATE switch_logs SET verify_status = ?, verified_at = ?, verify_detail = ?, updated_at = ? WHERE id = ?`,
-        ).run('passed', now, JSON.stringify(result), now, row.id);
-      } else {
-        this.db.prepare(
-          `UPDATE switch_logs SET verify_status = ?, verified_at = ?, verify_detail = ?, bark_status = ?, bark_error = ?, updated_at = ? WHERE id = ?`,
-        ).run(passed ? 'passed' : 'failed', now, JSON.stringify(result), barkStatus, barkError, now, row.id);
-      }
-      this.audit.log({
-        actor: 'scheduler',
-        action: passed ? 'dns.verify_passed' : 'dns.verify_failed',
-        resourceType: 'switch_log',
-        resourceId: String(row.id),
-        summary: passed
-          ? `${row.record_name} 切换后 DNS 验证通过，期望值 ${result.expected} 已在公网解析中生效`
-          : `${row.record_name} 切换后 DNS 验证异常：期望 ${result.expected}，${failureDescription}`,
-        metadata: { switchLogId: row.id, targetId: row.target_id, recordName: row.record_name, recordType: row.record_type, expected: result.expected, observed: result.resolvers.map((r) => ({ resolver: r.resolver, passed: r.passed, observed: r.observed, error: r.error })) },
-      });
-      outcomes.push({ logId: row.id, passed, verifyStatus: passed ? 'passed' : 'failed', barkStatus });
+      outcomes.push(await this.verifySwitchLog(row, now));
     }
     return outcomes;
+  }
+
+  private async verifySwitchLog(row: SwitchLogRow, now: number): Promise<VerificationOutcome> {
+    const expected = row.final_value ?? row.desired_value;
+    let result: DnsVerificationResult;
+    try {
+      result = await this.verifier.verify(
+        { recordName: row.record_name, recordType: row.record_type, expectedValue: expected, proxied: row.proxied === 1 },
+        now,
+      );
+    } catch (error) {
+      result = {
+        passed: false, checkedAt: now, recordName: row.record_name, recordType: row.record_type, proxied: row.proxied === 1,
+        queryType: row.record_type, expected,
+        resolvers: [{ resolver: 'DNS 验证器', endpoint: '', passed: false, observed: [], error: error instanceof Error ? error.message.slice(0, 180) : '验证执行异常' }],
+      };
+    }
+    const passed = result.passed;
+    const failureDescription = this.describeResolverFailures(result);
+    let barkStatus = 'not_required';
+    let barkError: string | null = null;
+    if (!passed) {
+      const delivery = await this.sendAlert('failure', {
+        title: 'TempoDNS · DNS 切换后验证异常',
+        body: this.verificationBody(row, result, failureDescription, now),
+      }, 'verification_failure', row.id);
+      barkStatus = delivery.status;
+      barkError = delivery.error;
+    } else if (row.bark_status !== null) {
+      // Preserve the delivery status recorded when the successful DNS change notification was sent.
+      barkStatus = row.bark_status;
+      barkError = row.bark_error;
+    }
+    if (passed && row.bark_status !== null) {
+      this.db.prepare(
+        `UPDATE switch_logs SET verify_status = ?, verified_at = ?, verify_detail = ?, updated_at = ? WHERE id = ?`,
+      ).run('passed', now, JSON.stringify(result), now, row.id);
+    } else {
+      this.db.prepare(
+        `UPDATE switch_logs SET verify_status = ?, verified_at = ?, verify_detail = ?, bark_status = ?, bark_error = ?, updated_at = ? WHERE id = ?`,
+      ).run(passed ? 'passed' : 'failed', now, JSON.stringify(result), barkStatus, barkError, now, row.id);
+    }
+    this.audit.log({
+      actor: 'scheduler',
+      action: passed ? 'dns.verify_passed' : 'dns.verify_failed',
+      resourceType: 'switch_log',
+      resourceId: String(row.id),
+      summary: passed
+        ? `${row.record_name} 切换后 DNS 验证通过，期望值 ${result.expected} 已在公网解析中生效`
+        : `${row.record_name} 切换后 DNS 验证异常：期望 ${result.expected}，${failureDescription}`,
+      metadata: { switchLogId: row.id, targetId: row.target_id, recordName: row.record_name, recordType: row.record_type, expected: result.expected, observed: result.resolvers.map((r) => ({ resolver: r.resolver, passed: r.passed, observed: r.observed, error: r.error })) },
+    });
+    return { logId: row.id, passed, verifyStatus: passed ? 'passed' : 'failed', barkStatus };
   }
 
   private describeResolverFailures(result: DnsVerificationResult): string {
@@ -538,13 +558,5 @@ export class SchedulerService {
       `切换时间：${new Date(row.created_at).toISOString()}`,
       `验证时间：${new Date(now).toISOString()}`,
     ].join('\n');
-  }
-}
-
-function normalizeSafe(type: string, value: string): string {
-  try {
-    return normalizeRecordValue(type, value);
-  } catch {
-    return value;
   }
 }

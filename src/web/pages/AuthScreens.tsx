@@ -8,9 +8,8 @@ import {
   QrCode,
   ShieldCheck,
   Sparkles,
-  X,
 } from 'lucide-react';
-import { BrandMark, CopyButton, ErrorAlert, PasswordInput, RecoveryCodes, Spinner } from '../components/ui';
+import { BrandMark, CopyButton, ErrorAlert, isStrongPassword, PasswordChecklist, PasswordInput, RecoveryCodes, Spinner } from '../components/ui';
 import { Checkbox } from '../components/ui/checkbox';
 import { api, ApiError, errorMessage } from '../api';
 import type { EnrollmentBundle } from '../types';
@@ -69,23 +68,6 @@ function AuthShell({ children }: { children: ReactNode }) {
         <p className="auth-footnote">受保护的管理控制台 · 所有操作均记录审计日志</p>
       </section>
     </div>
-  );
-}
-
-function PasswordChecklist({ password }: { password: string }) {
-  const checks = [
-    { ok: password.length >= 12, label: '至少 12 个字符' },
-    { ok: [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z0-9]/].filter((r) => r.test(password)).length >= 3, label: '包含大小写、数字、符号中的三类' },
-  ];
-  return (
-    <ul className="password-checks" aria-label="密码要求">
-      {checks.map((item) => (
-        <li key={item.label} className={item.ok ? 'ok' : ''}>
-          {item.ok ? <Check size={13} aria-hidden="true" /> : <X size={13} aria-hidden="true" />}
-          {item.label}
-        </li>
-      ))}
-    </ul>
   );
 }
 
@@ -284,8 +266,7 @@ export function SetupWizard({
       setError('两次输入的密码不一致');
       return;
     }
-    const classes = [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z0-9]/].filter((r) => r.test(password)).length;
-    if (mode === 'fresh' && (password.length < 12 || classes < 3)) {
+    if (mode === 'fresh' && !isStrongPassword(password)) {
       setError('密码需至少 12 个字符，并包含大小写字母、数字、特殊符号中的至少三类');
       return;
     }

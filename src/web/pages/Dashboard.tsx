@@ -45,7 +45,9 @@ export function Dashboard({
   const [recent, setRecent] = useState<AuditEntry[]>([]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'hidden') setNow(Date.now());
+    }, 1000);
     return () => window.clearInterval(timer);
   }, []);
 
